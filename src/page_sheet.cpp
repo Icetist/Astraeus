@@ -202,13 +202,22 @@ D2D1_RECT_F Box(Canvas& c, const Theme& t, const D2D1_RECT_F& r, const wchar_t* 
 
 int Segmented(Ui& ui, const Theme& t, const char* id, const D2D1_RECT_F& r, const wchar_t* const* labels, int n, int cur, bool live) {
     Canvas& c = ui.C();
-    float seg = Width(r) / n, rad = Height(r) / 2;
+    constexpr int kMaxSegs = 8;
+    constexpr float kSegRoom = 10; // the least room each side of a word before the cells size to their words
+    float rad = Height(r) / 2, edge[kMaxSegs + 1] = {r.left};
+    n = (std::min)(n, kMaxSegs);
+    float words[kMaxSegs] = {}, sum = 0, widest = 0;
+    for (int i = 0; i < n; ++i) words[i] = c.Measure(labels[i], Weight::Medium, 11.5f), sum += words[i], widest = (std::max)(widest, words[i]);
+    bool even = Width(r) / n - widest >= 2 * kSegRoom; // room for every word: equal cells, as always
+    float spare = (Width(r) - sum) / n;
+    for (int i = 0; i < n; ++i) edge[i + 1] = edge[i] + (even ? Width(r) / n : words[i] + spare); // tight: each word gets its width and an equal share of the rest
     c.Fill(r, rad, t.track.Alpha(0.7f));
-    float x = ui.Smooth(Ui::Id(id, 99), r.left + seg * cur, 18); // thumb slides between options
-    c.Fill({x + 3, r.top + 3, x + seg - 3, r.bottom - 3}, rad - 3, t.accent); // solid, as every other accented control in settings
+    int at = (std::clamp)(cur, 0, n - 1);
+    float x = ui.Smooth(Ui::Id(id, 99), edge[at], 18), w = ui.Smooth(Ui::Id(id, 98), edge[at + 1] - edge[at], 18); // thumb slides between options, and resizes to each
+    if (cur >= 0 && cur < n) c.Fill({x + 3, r.top + 3, x + w - 3, r.bottom - 3}, rad - 3, t.accent); // solid, as every other accented control in settings
     int picked = -1;
     for (int i = 0; i < n; ++i) {
-        D2D1_RECT_F cell = {r.left + seg * i, r.top, r.left + seg * (i + 1), r.bottom};
+        D2D1_RECT_F cell = {edge[i], r.top, edge[i + 1], r.bottom};
         Ui::Hit h = live ? ui.Button(Ui::Id(id, i), cell) : Ui::Hit{};
         if (live) ui.Mark(Ui::Role::Toggle, i == cur);
         if (h.clicked && i != cur) picked = i;

@@ -90,7 +90,7 @@ std::vector<std::wstring> SplitLines(const std::wstring& s) {
     return out;
 }
 
-const wchar_t* const kPageKeys[Model::kPageIds] = {L"home", L"media", L"system", L"network", L"tools", L"shelf", L"widgets", L"games"};
+const wchar_t* const kPageKeys[Model::kPageIds] = {L"home", L"media", L"system", L"network", L"tools", L"shelf", L"widgets", L"games", L"capture"};
 const wchar_t* const kTileKeys[Model::kToolTiles] = {L"screenshot", L"color", L"awake", L"notifications", L"dnd", L"saver", L"airplane", L"settings", L"workspaces", L"language", L"bin", L"updates", L"nightlight", L"hdr", L"hotspot", L"nearby"};
 constexpr wchar_t kNoneVal[] = L"none"; // every tile taken off: an empty text would read as never set
 
@@ -205,7 +205,7 @@ Model::Model(const Config& c) : cfg(c), portable(sys::IsPortable()), look(sys::R
     clipOn = flag(L"ClipOn", 0);
     clipSecs = sys::ReadNum(L"ClipSeconds", 30);
     if (std::find(std::begin(kClipSecs), std::end(kClipSecs), clipSecs) == std::end(kClipSecs)) clipSecs = 30;
-    clipQuality = (std::clamp)(sys::ReadNum(L"ClipQuality", 1), 0, 2);
+    clipQuality = (std::clamp)(sys::ReadNum(L"ClipQuality", 1), 0, kClipQualities - 1);
     clipAudio = (std::clamp)(sys::ReadNum(L"ClipAudio", 1), 0, 2);
     clipCursor = flag(L"ClipCursor", 0);
     clipKey = sys::ReadNum(L"ClipKey", clipKey) & 0x7FF;
@@ -213,12 +213,31 @@ Model::Model(const Config& c) : cfg(c), portable(sys::IsPortable()), look(sys::R
     clipKeyLong = sys::ReadNum(L"ClipKeyLong", 0) & 0x7FF;
     clipAfter = sys::ReadNum(L"ClipAfter", 0);
     if (std::find(std::begin(kClipAfters), std::end(kClipAfters), clipAfter) == std::end(kClipAfters)) clipAfter = 0;
-    clipFps = sys::ReadNum(L"ClipFps", 60) == 30 ? 30 : 60;
+    clipFps = sys::ReadNum(L"ClipFps", 60);
+    if (std::find(std::begin(kClipFpss), std::end(kClipFpss), clipFps) == std::end(kClipFpss)) clipFps = 60;
     clipHeight = sys::ReadNum(L"ClipHeight", 0);
     if (std::find(std::begin(kClipHeights), std::end(kClipHeights), clipHeight) == std::end(kClipHeights)) clipHeight = 0;
     clipMic = flag(L"ClipMic", 0);
     clipVoice = flag(L"ClipVoice", 0);
     clipPhrase = PhraseFrom(sys::ReadText(L"ClipPhrase")); // an older free phrase keeps its first two words, after astra
+    capOn = flag(L"CapOn", 0);
+    capKeyShot = sys::ReadNum(L"CapKeyShot", capKeyShot) & 0xFFF;
+    capKeyRec = sys::ReadNum(L"CapKeyRec", capKeyRec) & 0xFFF;
+    capCopy = flag(L"CapCopy", 1), capSave = flag(L"CapSave", 1), capEdit = flag(L"CapEdit", 0), capCursor = flag(L"CapCursor", 0);
+    capFormat = (std::clamp)(sys::ReadNum(L"CapFormat", 0), 0, 2);
+    capQuality = (std::clamp)(sys::ReadNum(L"CapQuality", 92), 50, 100);
+    capDelay = sys::ReadNum(L"CapDelay", 0);
+    if (capDelay != 0 && capDelay != 3 && capDelay != 5 && capDelay != 10) capDelay = 0;
+    recCodec = (std::clamp)(sys::ReadNum(L"RecCodec", 0), 0, 2);
+    recRate = (std::clamp)(sys::ReadNum(L"RecRate", 1), 0, 2);
+    recMbps = (std::clamp)(sys::ReadNum(L"RecMbps", 16), 1, 200);
+    recQuality = (std::clamp)(sys::ReadNum(L"RecQuality", 70), 1, 100);
+    recFps = sys::ReadNum(L"RecFps", 60);
+    if (recFps != 30 && recFps != 60 && recFps != 120 && recFps != 144) recFps = 60;
+    recHeight = sys::ReadNum(L"RecHeight", 0);
+    if (std::find(std::begin(kClipHeights), std::end(kClipHeights), recHeight) == std::end(kClipHeights)) recHeight = 0;
+    recKeySecs = (std::clamp)(sys::ReadNum(L"RecKeySecs", 2), 1, 10);
+    recFrag = flag(L"RecFrag", 0), recSound = flag(L"RecSound", 1), recMic = flag(L"RecMic", 0), recCursor = flag(L"RecCursor", 1), recClicks = flag(L"RecClicks", 0);
     {
         std::wstring off = sys::ReadText(L"ClipsOff");
         for (size_t at = 0; at <= off.size();) {
@@ -784,17 +803,17 @@ void Model::SetTiles(const std::vector<int>& order) {
 }
 
 const wchar_t* Model::PageName(int id) {
-    static const wchar_t* const kNames[kPageIds] = {L"Home", L"Media", L"System", L"Network", L"Tools", L"Shelf", L"Widgets", L"Games"};
+    static const wchar_t* const kNames[kPageIds] = {L"Home", L"Media", L"System", L"Network", L"Tools", L"Shelf", L"Widgets", L"Games", L"Capture"};
     return kNames[(std::clamp)(id, 0, kPageIds - 1)];
 }
 
 const wchar_t* Model::PageAbout(int id) {
-    static const wchar_t* const kAbout[kPageIds] = {L"Your overview at a glance", L"What's playing and its controls", L"CPU, memory and what's running", L"Speed and what's connected", L"Power, timers and quick tiles", L"Files kept close at hand", L"Your board of widgets", L"What you play and for how long"};
+    static const wchar_t* const kAbout[kPageIds] = {L"Your overview at a glance", L"What's playing and its controls", L"CPU, memory and what's running", L"Speed and what's connected", L"Power, timers and quick tiles", L"Files kept close at hand", L"Your board of widgets", L"What you play and for how long", L"Screenshots and screen recording"};
     return kAbout[(std::clamp)(id, 0, kPageIds - 1)];
 }
 
 int Model::PageGlyph(int id) {
-    static const int kGlyphs[kPageIds] = {glyph::Overview, glyph::Music, glyph::System, glyph::Network, glyph::Tools, glyph::Shelf, glyph::Dashboard, glyph::Pad};
+    static const int kGlyphs[kPageIds] = {glyph::Overview, glyph::Music, glyph::System, glyph::Network, glyph::Tools, glyph::Shelf, glyph::Dashboard, glyph::Pad, glyph::Camera};
     return kGlyphs[(std::clamp)(id, 0, kPageIds - 1)];
 }
 
@@ -1230,17 +1249,32 @@ void Model::OnGame(int event) {
     if (event == GameLog::kStarted && gameQuiet && !quiet) SetQuiet(true), quietByGame = true; // left on if it was on already: it's theirs, not the game's
 }
 
+std::wstring Model::ShotFolder() {
+    PWSTR p = nullptr;
+    std::wstring out;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Screenshots, KF_FLAG_CREATE, nullptr, &p))) out = p; // where windows' own screenshots go
+    CoTaskMemFree(p);
+    return out;
+}
+
+std::wstring Model::ClipSpan(int secs) {
+    if (secs < 60) return std::to_wstring(secs) + L" s";
+    if (secs % 60 == 0) return std::to_wstring(secs / 60) + L" min";
+    return std::to_wstring(secs / 60) + L"." + std::to_wstring(secs % 60 * 10 / 60) + L" min";
+}
+
 void Model::ClipSync() {
-    static int tried = 0; // the settings a failed start was tried with: not tried again every second
+    static uint64_t tried = 0; // the settings a failed start was tried with: not tried again every second
     static HWND followed = nullptr;
-    int sig = clipOn | clipSecs << 1 | clipQuality << 9 | clipAudio << 11 | clipCursor << 13 | (clipFps == 30) << 14 | clipMic << 15 | clipHeight << 16 | ((clipKeyLong & 0xFF) != 0) << 28;
+    uint64_t sig = (uint64_t)clipOn | (uint64_t)clipSecs << 1 | (uint64_t)clipQuality << 12 | (uint64_t)clipAudio << 14 | (uint64_t)clipCursor << 16 | (uint64_t)clipFps << 17 |
+                   (uint64_t)clipMic << 25 | (uint64_t)clipHeight << 26 | (uint64_t)((clipKeyLong & 0xFF) != 0) << 40; // every setting the recorder starts with, none overlapping
     bool want = clipOn && games.Playing() && games.Window() && !clipsOff.count(games.Now().id);
     if (!want) {
         if (clip) ClipKeys(false), clip.reset();
         clipWhy.clear(), tried = 0, followed = nullptr;
         return;
     }
-    static int running = 0; // the settings the recorder runs with
+    static uint64_t running = 0; // the settings the recorder runs with
     static std::wstring recording; // and the game it records: its sound is that game's process
     if (clip && running != sig) ClipKeys(false), clip.reset(); // a setting changed: it starts again with it
     if (clip && recording != games.Now().id) ClipKeys(false), clip.reset(), tried = 0; // another game took over: its own picture and sound from here
@@ -1843,7 +1877,7 @@ std::wstring Model::DeskItemText(int k, int& icon) const {
         if (!clip) return clipWhy.empty() ? L"" : L"Can't record this game";
         if (clipSavedAt && GetTickCount64() - clipSavedAt < kSavedShowMs) return L"Clip saved";
         if (clip->Paused()) return L"Paused";
-        return clipSecs < 60 ? L"Recording · last " + std::to_wstring(clipSecs) + L" s" : L"Recording · last " + std::to_wstring(clipSecs / 60) + L" min";
+        return L"Recording · last " + ClipSpan(clipSecs);
     }
     case kDBtBattery: { // the lowest first, and a second if there is one
         std::lock_guard<std::mutex> g(btChargeLock);

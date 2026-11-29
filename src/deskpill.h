@@ -78,6 +78,7 @@ public:
 
     std::function<void()> onOpen, onEdit, onDone; // a click, a right click, the editor gone
     std::function<void()> onLook, onStudioDone; // the editor wants another theme showing; the widgets editor gone
+    std::function<void()> onDrag; // something dragged onto it: the panel's shelf takes it
 
 private:
     struct Spec { // what's kept; a working copy while editing, saved as each drag lands
@@ -193,6 +194,7 @@ private:
     History::Snap SpecSnap() const;
     void SpecLoad(const History::Snap& s);
     HWND hwnd = nullptr;
+    IDropTarget* handOff = nullptr; // passes a drag on to the panel
     HMONITOR screen = nullptr;
     RECT monitor = {}, work = {};
     float scale = 1, MW = 0, MH = 0;

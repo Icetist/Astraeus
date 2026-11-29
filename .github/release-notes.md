@@ -1,39 +1,48 @@
-## Astraeus 2.9.1: The Heads-Up Update
+## Astraeus 2.9.2: The Capture Update
 
 Hey everyone!
 
-This one is all about Astraeus telling you things before you have to go looking. It reminds you of your next meeting and gets you into the call, shows which app is using your mic or camera, follows your downloads as they come in, and finally lets you search Settings. Oh, and you can now just say it to save a clip. Enjoy!
+This one is all about catching what's on your screen. Astraeus can now take screenshots, mark them up and record your screen, all from a new Capture page. The shelf learned to convert, zip and move your files on the way out, and game clips can now be a lot longer without eating your memory. Enjoy!
 
 ### New Content
 
-**Live Pills**
-- Added meeting reminders. Five minutes before an event on your calendar, a banner shows what's coming up, with a **Join** button when it has a Teams, Zoom, Meet or Webex link.
-- Added a pill when an app starts using your microphone or camera, plus a small dot on the island for as long as it does: green for the camera, orange for the microphone.
-- Added live downloads. While Chrome, Edge or Firefox downloads something, a pill shows its name, size and speed. When it's done, click the pill to see the file in its folder.
-- Added a **Live pills** card in Settings to switch each of these off.
+**Capture**
+- Added the **Capture** page. Add it to the rail from the page editor, and the first time you open it, it asks before taking **PrtScn** and **Win+Shift+R** from Windows. You can pick your own keys instead.
+- Added screenshots. Pick an area, a window or a whole screen, with a magnifier for the exact pixel. **Enter** takes it, **E** opens it in the editor.
+- Added a screenshot delay of 3, 5 or 10 seconds.
+- Added the screenshot editor: **Crop**, **Pen**, **Highlighter**, **Arrow**, **Line**, **Rectangle**, **Ellipse**, **Text**, **Blur**, **Pixelate**, **Numbered steps** and **Spotlight**, then save, save as or copy.
+- Added screen recording. Pick a window, a screen or an area, and a small chip in the corner shows the time, with pause and stop. The chip never shows up in the video.
+- Added **Microphone** and **App sound** for recordings. Record a window and only that app's sound goes in, or the whole PC's for a screen or an area. Your voice also gets a track of its own.
+- Added H.264, HEVC and AV1, bitrate or quality, 30 to 144 fps, and a crash-safe mode for recordings.
+- Added your newest screenshots and recordings to the page, with a switch between them. Click one to edit it, or right-click to show it in File Explorer, copy it or delete it.
+- Screenshots go to **Pictures › Screenshots** and recordings to **Videos › Screen Recordings**, just like Windows' own.
 
-**Clips**
-- Added **Say a phrase to save a clip** on the Games page. Say **"Astra clip that"** while a game records and the clip is saved, just like the shortcut. It's heard on your PC only.
-- "Astra" always comes first, and the two words after it are yours to pick.
-- Added **Size** and **Turn** to the Clip Studio: zoom in on the action, or tilt the picture.
+**Shelf**
+- Added **Convert**. Right-click files on the shelf to turn pictures into another format like JPG, PNG or WebP, several pictures into one PDF, and sound or video into MP3, FLAC and more.
+- Added a choice when you drag files off the shelf: press **Space** on the way to switch between **Copy**, **Fast copy**, **Move**, **Zip** and **Convert**.
+- Added dropping files onto the long pill: they go straight to the shelf.
 
-**Tools**
-- Added the **Night light**, **HDR**, **Mobile hotspot** and **Nearby sharing** tiles. HDR only shows up when a screen supports it, and the hotspot only when your PC can share its connection.
+**Games**
+- Added **Use my own picture…** to a game's right-click menu, for a cover of your own.
+- Added longer clips. The clip length is now a slider from 15 seconds to 30 minutes, kept on your disk instead of in memory.
+- Added a **Max** clip quality.
+- Added a **Saving…** card to Newest clips while a clip is being written. The clip takes its place once it's done, so you never open one that's only half there.
 
-**Long Pill**
-- Added **Bluetooth battery**, which shows your connected devices' battery, lowest first.
-
-**Settings**
-- Added search. Click **Search** at the top of Settings or press **Ctrl+F**, type a few letters, and pick a result to jump straight to it.
-- Added a full-screen **What's new** after every update, whether you updated by hand or Astraeus did it on its own. You can open it again from **Settings › Updates**.
+**Clip Studio**
+- Added size and turn to the moving frame. Set them at two spots and the picture glides between them.
 
 ### Quality of Life
-- A game you add from its file is now named after its window, not its file.
-- Clip pictures in the Clip Studio now load faster.
-- The volume and brightness pill is no longer experimental.
+- Saving an edit in the Clip Studio is now about twice as fast, and a plain tall or square crop is quickest of all.
+- You can leave the Clip Studio while it saves. The save carries on, a **Saving…** card shows on the Games page, and a notification tells you when it's done.
+- The Clip Studio now says when it's getting the sound ready, so the percentage only shows once it's really counting.
+- The shelf's right-click menu now fits the panel, in two columns.
+- Choice rows on the Games page give every option room around its word.
+- Leaving the Clip Studio takes you back to the page you opened it from.
 
 ### Bug Fixes
-- Fixed Astraeus not telling you it had updated when it updated itself in the background.
+- Fixed game covers that couldn't be found being looked up again and again. They now wait longer each time, and all of them pause when the cover service is down.
+- Fixed the shelf's "Cleared" message being cut off.
+- Fixed an edited clip coming out as smeared lines when the game's window wasn't a common size.
 
 > [!NOTE]
 > The executable is not code-signed yet, so Windows SmartScreen may show an "unknown publisher" warning the first time. Click **More info → Run anyway**.

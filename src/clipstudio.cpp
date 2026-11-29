@@ -28,6 +28,7 @@ namespace {
 
 constexpr wchar_t kClass[] = L"AstraeusClipStudio";
 constexpr UINT kEngineMsg = WM_APP + 1, kWorkMsg = WM_APP + 2, kMixMsg = WM_APP + 3; // the media engine's news, the worker's, the mix engine's
+constexpr int kPctReady = -2; // a clip being made, its sound still being read: no frames yet to count
 constexpr float kPanelW = 340, kPanelGap = 20; // the effects panel, right of the picture
 constexpr float kLeaveSec = 0.24f;
 constexpr float kSide = 40, kTopH = 76; // the room's margins: the name above, the video between
@@ -166,6 +167,12 @@ ClipStudio::ClipStudio(Model& m, HMONITOR mon, const std::wstring& file) : model
 }
 
 ClipStudio::~ClipStudio() {
+    if (busy) { // left while saving: the save goes on, and its news goes to the panel
+        std::lock_guard<std::mutex> lock(work->mu);
+        if (work->done && !work->told) work->told = true, TellPanel(model.notify, *work); // done already, but the studio never heard
+        else work->orphan = model.notify;
+        ++model.clipsSaving; // the games page shows it as being saved until the panel hears
+    }
     Release();
     take.reset();
     if (mixEngine) mixEngine->Shutdown(); // lets go of the mix file, so it can go
@@ -385,15 +392,29 @@ namespace {
 bool MakeClip(const std::wstring& file, const clipedit::Edit& c, std::shared_ptr<const sys::audiofx::Pcm> sound, std::shared_ptr<const sys::audiofx::Pcm> song, const std::wstring& out,
               std::atomic<int>* pct, std::wstring& why) {
     if (!clipedit::Reworked(c)) return clips::Trim(file, c.from, c.to, out, why); // only trimmed: copied as it is, instantly and losing nothing
+    if (pct) *pct = kPctReady;
     if (!sound) { // not read yet: read now
         sys::audiofx::Pcm own;
         std::wstring skip;
         if (sys::audiofx::Decode(file, own, skip)) sound = std::make_shared<const sys::audiofx::Pcm>(std::move(own));
     }
     sys::audiofx::Pcm mix = sys::audiofx::Mix(c, sound.get(), c.song.empty() ? nullptr : song.get());
+    if (pct) *pct = 0; // the frames from here: each one counts
     return sys::render::Render(file, c, mix, out, pct, why);
 }
 
+}
+
+void ClipStudio::TellPanel(HWND panel, const Work& w) { // under w's lock
+    bool shrunk = w.kind == 4; // a small copy: the panel puts it on the clipboard, so it gets the file, not words
+    auto* text = new std::wstring(shrunk ? w.newPath : w.text);
+    if (!PostMessageW(panel, WM_APP_STUDIOSAVED, shrunk ? (w.ok ? 2 : 0) : (w.ok ? 1 : 0), reinterpret_cast<LPARAM>(text))) delete text;
+}
+
+void ClipStudio::Finish(const std::shared_ptr<Work>& w, HWND to) {
+    std::lock_guard<std::mutex> lock(w->mu);
+    if (!w->orphan) PostMessageW(to, kWorkMsg, 0, 0);
+    else if (!w->told) w->told = true, TellPanel(w->orphan, *w);
 }
 
 void ClipStudio::Toggle() {
@@ -463,7 +484,7 @@ void ClipStudio::SaveOver() { // the edit takes the clip's place; the original g
     HWND to = hwnd;
     std::thread([w, file, c, sound, song, to] {
         CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-        std::wstring tmp = file.substr(0, file.size() - 4) + L" (saving).mp4", why;
+        std::wstring tmp = file + L".part", why; // not an .mp4 until it's done: the clips list never shows it half made
         bool ok = MakeClip(file, c, sound, song, tmp, &w->pct, why);
         if (ok && !(clips::Recycle(file) && MoveFileExW(tmp.c_str(), file.c_str(), MOVEFILE_REPLACE_EXISTING))) ok = false, why = L"The original couldn't be replaced: is it open somewhere?";
         if (!ok) DeleteFileW(tmp.c_str());
@@ -472,7 +493,7 @@ void ClipStudio::SaveOver() { // the edit takes the clip's place; the original g
             std::lock_guard<std::mutex> lock(w->mu);
             w->done = true, w->ok = ok, w->kind = 1, w->text = ok ? L"Saved. The original is in the Recycle Bin if you want it back" : why;
         }
-        PostMessageW(to, kWorkMsg, 0, 0);
+        Finish(w, to);
     }).detach();
 }
 
@@ -488,16 +509,17 @@ void ClipStudio::SaveCopy() { // the edit beside the clip, which stays as it was
     HWND to = hwnd;
     std::thread([w, file, out, c, sound, song, to] {
         CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-        std::wstring why;
-        bool ok = MakeClip(file, c, sound, song, out, &w->pct, why);
-        if (!ok) DeleteFileW(out.c_str());
+        std::wstring why, part = out + L".part"; // not an .mp4 until it's done: the clips list never shows it half made
+        bool ok = MakeClip(file, c, sound, song, part, &w->pct, why);
+        if (ok && !MoveFileExW(part.c_str(), out.c_str(), MOVEFILE_REPLACE_EXISTING)) ok = false, why = L"The copy couldn't be finished";
+        if (!ok) DeleteFileW(part.c_str());
         CoUninitialize();
         {
             std::lock_guard<std::mutex> lock(w->mu);
             w->done = true, w->ok = ok, w->kind = 2, w->newPath = out;
             w->text = ok ? L"Saved a copy: " + out.substr(out.find_last_of(L'\\') + 1, out.size() - out.find_last_of(L'\\') - 5) : why;
         }
-        PostMessageW(to, kWorkMsg, 0, 0);
+        Finish(w, to);
     }).detach();
 }
 
@@ -517,7 +539,7 @@ void ClipStudio::ShrinkCopy() { // made small enough for a chat's upload limit, 
             std::lock_guard<std::mutex> lock(w->mu);
             w->done = true, w->ok = ok, w->kind = 4, w->newPath = out, w->text = why;
         }
-        PostMessageW(to, kWorkMsg, 0, 0);
+        Finish(w, to);
     }).detach();
 }
 
@@ -759,7 +781,7 @@ LRESULT ClipStudio::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         else if (wp == 'S') SplitHere();
         else if (wp == VK_DELETE) RemoveHere();
         else if (wp == VK_F2) StartName();
-        else if (wp == VK_ESCAPE) AskLeave(L"Your trim isn't saved. Esc again to leave without it");
+        else if (wp == VK_ESCAPE) AskLeave(L"Your changes aren't saved. Esc again to leave without them");
         return 0;
     }
     case WM_CLOSE:
@@ -794,6 +816,7 @@ bool ClipStudio::IconTool(const Theme& t, const char* id, D2D1_POINT_2F c, int i
 }
 
 void ClipStudio::AskLeave(const wchar_t* again) {
+    if (busy) return Leave(); // a save on its way carries on without the studio, and the panel says when it's done
     if (Edited() && !leaveAsked && steps.size() > 1) leaveAsked = true, Say(again);
     else Leave();
 }
@@ -801,7 +824,7 @@ void ClipStudio::AskLeave(const wchar_t* again) {
 void ClipStudio::DrawTop(const Theme& t, float a) {
     Canvas& c = *canvas;
     float y = 22 + (1 - a) * -8, mid = y + kIconBtn / 2;
-    if (IconTool(t, "cs.back", {kSide + kIconBtn / 2, mid}, kDrawBack, L"Back to the games page  ·  Esc", true)) AskLeave(L"Your trim isn't saved. Press back again to leave without it");
+    if (IconTool(t, "cs.back", {kSide + kIconBtn / 2, mid}, kDrawBack, L"Back  ·  Esc", true)) AskLeave(L"Your changes aren't saved. Press back again to leave without them");
     float x = kSide + kIconBtn + 10, room = W - x - kSide - 280;
     D2D1_RECT_F title = Rect(x, mid - 17, room, 26);
     if (naming) {
@@ -830,7 +853,7 @@ void ClipStudio::DrawTop(const Theme& t, float a) {
     D2D1_RECT_F doneBtn = Rect(W - kSide - doneW, mid - kToolH / 2, doneW, kToolH);
     float fw = c.Measure(L"Show in folder", Weight::Medium, 12) + kToolPad;
     if (Tool(t, "cs.folder", Rect(doneBtn.left - kToolGap - fw, doneBtn.top, fw, kToolH), L"Show in folder", L"Opens its folder with the clip picked out", false, true)) clips::Show(path);
-    if (Tool(t, "cs.done", doneBtn, L"Done", L"Back to the games page  ·  Esc", true, true)) AskLeave(L"Your trim isn't saved. Press Done again to leave without it");
+    if (Tool(t, "cs.done", doneBtn, L"Done", L"Leave the studio  ·  Esc", true, true)) AskLeave(L"Your changes aren't saved. Press Done again to leave without them");
 }
 
 namespace {
@@ -843,6 +866,11 @@ float Wrap(float deg) { // into -180..180
     return deg;
 }
 
+}
+
+void ClipStudio::PoseNow(const clipedit::Pose& p) {
+    if (cut.moving && engine && !engine->IsPaused()) engine->Pause(); // a spot belongs to a moment: the clip holds still for it
+    clipedit::SetPose(cut, at, p);
 }
 
 void ClipStudio::DrawFraming(const Theme& t, const D2D1_RECT_F& r, const float m[6], float k, float a) {
@@ -865,31 +893,30 @@ void ClipStudio::DrawFraming(const Theme& t, const D2D1_RECT_F& r, const float m
     Tip(Rect(turn.x - kHandleHit, turn.y - kHandleHit, 2 * kHandleHit, 2 * kHandleHit), L"Drag to turn the picture. It settles on straight angles");
     Tip(Rect(grow.x - kHandleHit, grow.y - kHandleHit, 2 * kHandleHit, 2 * kHandleHit), L"Drag to make the picture bigger or smaller");
     if (!onTurn && !onGrow) Tip(r, L"Drag to move the picture. Scroll to resize it, Shift+scroll to turn it");
+    clipedit::Pose now = clipedit::PoseAt(cut, at); // where it is at the playhead: what the handles change
     if (input.pressed) {
         if (Close(ms, turn, kHandleHit)) {
-            frameKind = 3, grabAngle = cut.angle, grabTurn = std::atan2(ms.y - mid.y, ms.x - mid.x);
+            frameKind = 3, grabAngle = now.angle, grabTurn = std::atan2(ms.y - mid.y, ms.x - mid.x);
         } else if (Close(ms, grow, kHandleHit)) {
-            frameKind = 2, grabZoom = cut.zoom, grabDist = (std::max)(std::hypot(ms.x - mid.x, ms.y - mid.y), 1.0f);
+            frameKind = 2, grabZoom = now.zoom, grabDist = (std::max)(std::hypot(ms.x - mid.x, ms.y - mid.y), 1.0f);
         } else if (Inside(r, ms)) {
-            frameKind = 1, frameGrab = ms;
-            clipedit::FrameAt(cut, at, grabX, grabY);
-            if (cut.moving && engine && !engine->IsPaused()) engine->Pause(); // a spot is set at a moment: the clip holds still for it
+            frameKind = 1, frameGrab = ms, grabX = now.x, grabY = now.y;
         }
+        if (frameKind && cut.moving && engine && !engine->IsPaused()) engine->Pause(); // a spot is set at a moment: the clip holds still for it
     }
     if (frameKind) {
         if (input.down) {
             if (frameKind == 1) { // the hand's move, in the frame's pixels, back into the picture's: the picture follows the hand
                 float du = (ms.x - frameGrab.x) / k, dv = (ms.y - frameGrab.y) / k;
-                float nx = (std::clamp)(grabX - (m[0] * du + m[1] * dv) / vw, 0.0f, 1.0f), ny = (std::clamp)(grabY - (m[3] * du + m[4] * dv) / vh, 0.0f, 1.0f);
-                if (cut.moving) clipedit::SetSpot(cut, at, nx, ny);
-                else cut.frameX = nx, cut.frameY = ny;
+                now.x = (std::clamp)(grabX - (m[0] * du + m[1] * dv) / vw, 0.0f, 1.0f), now.y = (std::clamp)(grabY - (m[3] * du + m[4] * dv) / vh, 0.0f, 1.0f);
             } else if (frameKind == 2) {
-                cut.zoom = (std::clamp)(grabZoom * std::hypot(ms.x - mid.x, ms.y - mid.y) / grabDist, clipedit::kMinZoom, clipedit::kMaxZoom);
+                now.zoom = (std::clamp)(grabZoom * std::hypot(ms.x - mid.x, ms.y - mid.y) / grabDist, clipedit::kMinZoom, clipedit::kMaxZoom);
             } else {
                 float deg = Wrap(grabAngle + (std::atan2(ms.y - mid.y, ms.x - mid.x) - grabTurn) * kDegPerRad);
                 float straight = std::round(deg / kSnapEvery) * kSnapEvery;
-                cut.angle = std::fabs(deg - straight) < kSnapDeg ? Wrap(straight) : deg;
+                now.angle = std::fabs(deg - straight) < kSnapDeg ? Wrap(straight) : deg;
             }
+            PoseNow(now);
             ui.Wake();
         } else {
             frameKind = 0;
@@ -897,8 +924,9 @@ void ClipStudio::DrawFraming(const Theme& t, const D2D1_RECT_F& r, const float m
         }
     }
     if (!frameKind && Inside(Inset(r, -kHandleHit, -kHandleHit), ms) && input.wheel != 0) {
-        if (GetKeyState(VK_SHIFT) < 0) cut.angle = Wrap(cut.angle + input.wheel * kWheelTurn);
-        else cut.zoom = (std::clamp)(cut.zoom * std::pow(kWheelGrow, input.wheel), clipedit::kMinZoom, clipedit::kMaxZoom);
+        if (GetKeyState(VK_SHIFT) < 0) now.angle = Wrap(now.angle + input.wheel * kWheelTurn);
+        else now.zoom = (std::clamp)(now.zoom * std::pow(kWheelGrow, input.wheel), clipedit::kMinZoom, clipedit::kMaxZoom);
+        PoseNow(now);
         input.wheel = 0;
         Commit();
     }
@@ -1198,6 +1226,7 @@ void ClipStudio::DrawTip(const Theme& t, double now) {
 void ClipStudio::DrawToast(const Theme& t) {
     bool saying = !said.empty() && GetTickCount64() - saidAt < kSaidMs;
     int pct = work->pct;
+    if (busy && pct == kPctReady) said = L"Getting the sound ready…", saidAt = GetTickCount64(), saying = true; // before the first frame: nothing to count yet
     if (busy && pct >= 0) said = L"Making the clip…  " + std::to_wstring(pct) + L"%", saidAt = GetTickCount64(), saying = true; // stays up while it's made
     if (saying) toast = said;
     float a = ui.Smooth(Ui::Id("cs.toast"), saying ? 1.0f : 0, w::kPopFade);

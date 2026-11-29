@@ -15,6 +15,7 @@
 
 namespace {
 
+int studioFrom = Model::kPgGames; // the page that opened the clip studio
 constexpr float kThemeSec = 0.8f; // palette crossfade duration
 constexpr float kFlipRate = 3.4f; // the cover's turn, ~0.7 s
 constexpr float kRailEase = 14; // the rail's scroll glide rate
@@ -222,6 +223,7 @@ bool Drawer::RenewDev() {
     coverPrev.Reset();
     ForgetShelfArt();
     ForgetGameArt();
+    ForgetCaptureArt();
     pillLayer.Reset();
     pillKey = 0;
     skyLayer.Reset();
@@ -369,6 +371,7 @@ void Drawer::FreeDev() {
     coverPrev.Reset(); // the flip's old cover too: it would hold the device
     ForgetShelfArt(); // its previews belong to this device
     ForgetGameArt(); // and the games' pictures
+    ForgetCaptureArt(); // and the captures'
     if (frameWait) {
         CloseHandle(frameWait);
         frameWait = nullptr; // main loop falls back to plain msg wait
@@ -722,7 +725,7 @@ void Drawer::DrawBody(float h, float dt, double now) {
     pc.lyricsShift = medDoc ? medDoc->offsetMs / 1000.0 : 0;
     if (page != pageDrawn) pageDrawn = page, ++model.pageVisit;
     if (page != Model::kPgWidgets) model.faceSearch = false; // left the gallery: the keyboard goes back
-    ui.Block(touring || sheet > 0.01f || wsheet > 0.01f || ssheet > 0.01f || csheet > 0.01f || msheet > 0.01f); // page under a sheet takes no input
+    ui.Block(covered || sheet > 0.01f || wsheet > 0.01f || ssheet > 0.01f || csheet > 0.01f || msheet > 0.01f); // page under a sheet or the update's screen takes no input: its buttons came first and took continue's press
     if (under > 0.001f) { // a sheet that has taken over hides the page, skip drawing it
         switch (page) {
         case Model::kPgHome: DrawHome(pc); break;
@@ -732,6 +735,7 @@ void Drawer::DrawBody(float h, float dt, double now) {
         case Model::kPgTools: DrawTools(pc); break;
         case Model::kPgWidgets: DrawWidgetsPage(pc); break;
         case Model::kPgGames: DrawGames(pc); break;
+        case Model::kPgCapture: DrawCapture(pc); break;
         default: DrawShelf(pc); break;
         }
     }
@@ -821,6 +825,7 @@ void Drawer::PlayFull() {
 
 void Drawer::OpenStudio(const std::wstring& path) {
     if (studio) return;
+    studioFrom = page; // the games page or the capture page: it comes back to whichever opened it
     HMONITOR on = MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY);
     Close(); // the panel steps aside, the studio covers this screen
     studio = std::make_unique<ClipStudio>(model, on, path);
@@ -839,7 +844,7 @@ void Drawer::StudioFrame() {
     studio.reset(); // its window, device and player all go with it
     gfx::GiveBack();
     SyncDesk(); // the long pill comes back
-    AutoPage(Model::kPgGames); // back where it came from
+    AutoPage(studioFrom); // back where it came from
     pageSet = true;
     Open();
 }

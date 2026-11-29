@@ -2,6 +2,9 @@
 // the shelf's insides, shared by its sys_shelf*.cpp files only
 #include "shelf.h"
 
+#include <ole2.h>
+#include <wrl/client.h>
+
 #include <deque>
 #include <mutex>
 #include <string>
@@ -79,6 +82,7 @@ void ParseOld(const std::wstring& body, std::vector<ShelfItem>& out); // the pla
 void Sweep(bool images); // at launch: last run's temp copies, and every owned image when nothing was kept
 bool Kept(); // the keep switch as saved, for a last save at exit after a reset
 std::vector<ShelfFile> Files(const std::vector<std::wstring>& paths); // dropped paths as card files, folders marked
+Microsoft::WRL::ComPtr<IDropSource> Chooser(DropChoice& c); // the drag's source: reads space, tab and esc, and shows which on a hint by the mouse
 }
 
 }

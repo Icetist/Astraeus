@@ -57,6 +57,17 @@ struct Span {
 std::vector<Span> Highlight(const std::wstring& code); // a light tokenizer, good enough for a preview
 }
 
+struct DropChoice { // a drag out of the shelf: windows' own copy where it lands, or one of the shelf's own, picked with space on the way
+    enum Mode { kWindows, kFast, kMove, kZip, kConvert, kModes };
+    int mode = kWindows;
+    bool canMove = false; // its files are the user's own, not pictures the shelf keeps
+    std::vector<int> formats; // what its files can become; empty: no converting
+    int format = 0; // into formats
+    bool landed = false; // let go in one of the shelf's own modes
+    POINT at{}; // where, on screen
+    uint32_t back = 0x202020, text = 0xFFFFFF, accent = 0x4C8BF5; // the hint's colours, 0xrrggbb
+};
+
 class Shelf { // the shelf's history, newest first; costs nothing while nobody drops or copies
 public:
     static constexpr size_t kStackMax = 10; // files or images in one card
@@ -104,7 +115,10 @@ public:
     bool Keep() const { return keep; }
     void SetKeep(bool on); // off deletes what's on disk
 
-    bool DragOut(uint64_t id, const std::vector<size_t>& picks, HWND owner); // modal shell drag, true if dropped somewhere
+    std::vector<std::wstring> Paths(uint64_t id, const std::vector<size_t>& picks); // its files as real files: a kept image becomes one in temp
+    bool AddFiles(const std::vector<std::wstring>& paths); // what a zip or a convert made, as new cards
+    void Relocate(const std::wstring& from, const std::wstring& to); // moved: cards follow their files, folders and all
+    bool DragOut(uint64_t id, const std::vector<size_t>& picks, HWND owner, DropChoice* choice = nullptr); // modal shell drag, true if dropped somewhere; choice: space picks the shelf's own
     bool Copy(uint64_t id, CopyHow how, const std::vector<size_t>& picks); // onto the clipboard, never read back into the shelf
     int SaveImages(uint64_t id, const std::vector<size_t>& picks); // into downloads, returns how many
     void ShowInFolder(uint64_t id, size_t pick);

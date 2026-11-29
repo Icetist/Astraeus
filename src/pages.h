@@ -66,6 +66,8 @@ void DrawShelf(PageCtx& p); // files and notes dropped on the island
 void DrawWidgetsPage(PageCtx& p); // the board of widgets
 void DrawGames(PageCtx& p); // what's played, for how long, and how the games page behaves
 void ForgetGameArt(); // with the device: the pictures below belong to it, and the clips' too
+void DrawCapture(PageCtx& p); // screenshots and screen recording: the keys, the settings, the sounds and what was caught
+void ForgetCaptureArt(); // with the device: the captures' thumbnails belong to it
 void ForgetClipArt();
 void OpenRecordings(const std::wstring& game); // the games page shows that game's clips
 size_t ClipCount(Model& m, const std::wstring& game); // the clips in that game's folder now, not as many as were saved

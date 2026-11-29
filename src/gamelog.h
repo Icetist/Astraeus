@@ -59,6 +59,9 @@ public:
     size_t Hidden() const { return ignored.size(); }
     void Rename(const std::wstring& id, const std::wstring& name); // empty: its own name back. steam's cover for the new name is looked for
     void Refetch(const Game& g); // its cover looked for again, and preferred to the launcher's own once found
+    enum : WPARAM { kPickGame, kPickCover }; // what the picker's message is for: a program to add, or a game's own cover (lparam a new std::wstring with its id)
+    static std::wstring PickPicture(HWND owner); // windows' file picker for a picture; empty when cancelled
+    bool OwnCover(const std::wstring& id, const std::wstring& picture); // a copy of it kept with the covers and shown for the game: the original can go
     std::vector<Game> HiddenGames(); // named from the last scan or the history, by name
     void Remove(const std::wstring& id); // gone for good: unhidden and its time wiped, so a scan that finds it again counts it anew
 

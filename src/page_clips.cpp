@@ -31,6 +31,7 @@ constexpr float kBarH = 40, kHandleW = 10, kHeadW = 3; // the editor's timeline,
 constexpr float kEditPad = 14;
 constexpr size_t kNewest = 30, kPerGame = 500;
 constexpr float kArrow = 28; // the newest clips' paging arrows
+constexpr double kSavePulse = 4; // a saving card's breathing, radians a second
 constexpr UINT kThumbPx = 256, kFrameW = 960;
 constexpr double kThumbAt = 1.0; // a card's own picture: a second in, past any black first frame
 constexpr float kHoldSec = 0.9f; // binning a clip: held
@@ -209,6 +210,21 @@ bool Card(PageCtx& p, const clips::Clip& clip, const D2D1_RECT_F& r, int i, bool
     return h.clicked;
 }
 
+void SavingCard(PageCtx& p, const D2D1_RECT_F& r, int n) { // a clip still being written: it can't be opened yet, so it says so
+    Ui& ui = p.ui;
+    Canvas& c = ui.C();
+    const Theme& t = p.shell;
+    D2D1_RECT_F pic = Rect(r.left, r.top, Width(r), kThumbH);
+    float pulse = 0.5f + 0.5f * (float)std::sin(ui.Now() * kSavePulse); // breathing while it works
+    c.Fill(pic, kCardR, kBlack);
+    c.Fill(pic, kCardR, t.accent.Alpha(0.08f + 0.1f * pulse));
+    c.Text(L"Saving…", pic, Weight::Semi, 13, t.text.Alpha(0.6f + 0.4f * pulse), Align::Center);
+    c.Text(n == 1 ? L"A clip is being written" : std::to_wstring(n) + L" clips being written", Rect(r.left + 2, pic.bottom + 5, Width(r) - 4, 17), Weight::Medium, 12, t.text);
+    c.Text(L"It opens once it's done", Rect(r.left + 2, pic.bottom + 22, Width(r) - 4, 15), Weight::Light, 11, t.textDim);
+    ui.Name(L"A clip is being saved");
+    ui.KeepAlive();
+}
+
 int PerRow(float width) { return (std::max)(1, (int)((width + kCardGap) / (kCardW + kCardGap))); }
 
 float GridH(size_t count, float width) {
@@ -216,17 +232,18 @@ float GridH(size_t count, float width) {
     return (float)((count + per - 1) / per) * (kThumbH + kCardTextH + kCardGap);
 }
 
-void Grid(PageCtx& p, const std::vector<clips::Clip>& list, float& y, const D2D1_RECT_F& col, bool showGame, size_t max) {
+void Grid(PageCtx& p, const std::vector<clips::Clip>& list, float& y, const D2D1_RECT_F& col, bool showGame, size_t max, int saving = 0) { // saving: a card for the clips being written goes first
     int per = PerRow(Width(col));
     float cw = (Width(col) - (per - 1) * kCardGap) / per; // the row filled edge to edge
-    size_t n = (std::min)(list.size(), max);
+    size_t lead = saving > 0 ? 1 : 0, n = (std::min)(list.size(), max);
+    auto at = [&](size_t slot) { return Rect(col.left + (float)(slot % per) * (cw + kCardGap), y + (float)(slot / per) * (kThumbH + kCardTextH + kCardGap), cw, kThumbH + kCardTextH); };
+    if (lead) SavingCard(p, at(0), saving);
     for (size_t i = 0; i < n; ++i) {
-        float x = col.left + (float)(i % per) * (cw + kCardGap), top = y + (float)(i / per) * (kThumbH + kCardTextH + kCardGap);
-        D2D1_RECT_F r = Rect(x, top, cw, kThumbH + kCardTextH);
+        D2D1_RECT_F r = at(i + lead);
         if (r.bottom < p.area.top || r.top > p.area.bottom) continue;
         if (Card(p, list[i], r, (int)i, showGame)) p.wantClip = list[i].path; // opened full screen, in the studio
     }
-    y += GridH(n, Width(col));
+    y += GridH(n + lead, Width(col));
 }
 
 void GameView(PageCtx& p) {
@@ -283,15 +300,17 @@ void ClipsClose() { view = kMain, viewGame.clear(); }
 
 float ClipsRowH(Model& m, float width) {
     const auto& list = List(m, L"");
-    if (list.empty()) return 0;
-    return kRowHead + GridH((std::min)(list.size(), (size_t)PerRow(width)), width);
+    size_t lead = m.clipsSaving > 0 ? 1 : 0;
+    if (list.empty() && !lead) return 0;
+    return kRowHead + GridH((std::min)(list.size() + lead, (size_t)PerRow(width)), width);
 }
 
 void ClipsRow(PageCtx& p, float& y, const D2D1_RECT_F& col) {
     const auto& list = List(p.m, L"");
-    if (list.empty()) return;
+    size_t lead = p.m.clipsSaving > 0 ? 1 : 0;
+    if (list.empty() && !lead) return;
     Head(p.ui, p.shell, Rect(col.left, y, Width(col), kRowHead), L"NEWEST CLIPS", false);
-    size_t per = (size_t)PerRow(Width(col));
+    size_t per = (std::max)((size_t)PerRow(Width(col)) - lead, (size_t)1); // the saving card takes a place in the row
     if (rowStart >= list.size()) rowStart = 0; // fewer than before: back to the start
     if (list.size() > per) { // more than fit: arrows page through them, a row at a time
         float ax = col.right - kBtnW - 12 - 2 * kArrow, ay = y + 3 + kBtnH / 2;
@@ -311,5 +330,5 @@ void ClipsRow(PageCtx& p, float& y, const D2D1_RECT_F& col) {
     y += kRowHead;
     viewGame.clear(); // opened from here, back comes here
     std::vector<clips::Clip> shown(list.begin() + (ptrdiff_t)rowStart, list.begin() + (ptrdiff_t)(std::min)(rowStart + per, list.size()));
-    Grid(p, shown, y, col, true, per);
+    Grid(p, shown, y, col, true, per, p.m.clipsSaving);
 }

@@ -12,7 +12,7 @@ namespace shelfui {
 namespace {
 
 using K = sys::ShelfKind;
-constexpr float kMenuW = 206, kMenuRow = 27, kMenuPad = 6, kMenuSep = 9, kMenuCap = 24;
+constexpr float kMenuW = 206, kMenuRow = 27, kMenuRowMin = 21, kMenuPad = 6, kMenuSep = 9, kMenuCap = 24;
 constexpr float kHeadH = 46, kBarH = 30, kBarGap = 8; // the preview's title row and its row of actions
 constexpr float kPillPad = 14;
 constexpr float kTile = 104, kRowH = 42; // an open stack: picture tiles, file rows
@@ -20,10 +20,14 @@ constexpr float kNoteBarH = 50;
 constexpr int64_t kHourSecs = 3600, kDaySecs = 24 * 3600;
 constexpr size_t kPreviewText = 64 * 1024;
 
+constexpr size_t kWhereMax = 18; // a folder's name in a menu row, at most
+constexpr int kSmallerFormat = sys::FileJob::kJpg;
+
 struct Entry {
-    const wchar_t* label;
+    std::wstring label;
     Action act;
     bool danger = false, gap = false; // gap: a hairline above it
+    int arg = 0;
 };
 
 int64_t UnixNow() {
@@ -50,6 +54,25 @@ bool Loose(const sys::ShelfItem& it) { // has a real file to show or copy the pa
     return std::any_of(it.files.begin(), it.files.end(), [](const sys::ShelfFile& f) { return !f.owned; });
 }
 
+int MediaKind(const sys::ShelfItem& it) { // what every file of the card is, the same for all; kNoMedia when they differ
+    using J = sys::FileJob;
+    int kind = J::kNoMedia;
+    for (const auto& f : it.files) {
+        int m = f.dir ? J::kNoMedia : f.owned ? J::kPicture : J::MediaOf(f.path);
+        if (m == J::kNoMedia || (kind != J::kNoMedia && m != kind)) return J::kNoMedia;
+        kind = m;
+    }
+    return kind;
+}
+
+std::wstring Where(const std::wstring& front) { // " to Downloads", or "…" when there's no window to send to: a picker asks
+    if (front.empty()) return L"…";
+    std::wstring name = Folder(front + L"\\x");
+    if (name.empty()) name = front;
+    if (name.size() > kWhereMax) name = name.substr(0, kWhereMax - 1) + L"…";
+    return L" to " + name;
+}
+
 std::vector<Entry> Entries(const Model& m, const sys::ShelfItem& it) {
     std::vector<Entry> e = {{L"Paste", kPaste}};
     if (m.shelf.CanPlain(it)) e.push_back({L"Paste as plain text", kPastePlain}); // files paste as their paths
@@ -65,6 +88,15 @@ std::vector<Entry> Entries(const Model& m, const sys::ShelfItem& it) {
     if (it.HasFiles() && Loose(it)) e.push_back({L"Copy path", kCopyPath});
     if (it.Stack()) e.push_back({L"Ungroup", kUngroup});
     if (e.size() > typed) e[typed].gap = true;
+    if (it.HasFiles()) { // the last step: where the files go, and as what
+        size_t at = e.size();
+        std::wstring where = Where(V().front);
+        e.push_back({(where == L"…" ? L"Copy to" : L"Copy") + where, kSendCopy});
+        if (Loose(it)) e.push_back({(where == L"…" ? L"Move to" : L"Move") + where, kSendMove});
+        e.push_back({(where == L"…" ? L"Zip to" : L"Zip") + where, kSendZip});
+        if (MediaKind(it) != sys::FileJob::kNoMedia) e.push_back({L"Convert to…", kConvertMenu});
+        e[at].gap = true;
+    }
     e.push_back({it.note.empty() ? L"Add note" : L"Edit note", kNote, false, true});
     e.push_back({it.pinned ? L"Unpin" : L"Pin", kPin});
     e.push_back({L"Preview", kPreview});
@@ -273,12 +305,17 @@ void StackView(PageCtx& p, const D2D1_RECT_F& b, const sys::ShelfItem& it, bool 
 
 }
 
-void Do(PageCtx& p, uint64_t id, Action a, const std::vector<size_t>& picks) {
+void Do(PageCtx& p, uint64_t id, Action a, const std::vector<size_t>& picks, int arg) {
     Model& m = p.m;
     View& v = V();
     double now = p.ui.Now();
     const sys::ShelfItem* it = m.shelf.Find(id);
-    if (!it && a < kClearHour) return;
+    if (!it && (a < kClearHour || a >= kSendCopy)) return;
+    if (a >= kSendCopy && a != kConvertMenu && m.fileJob.Busy()) return Toast(v, now, L"One at a time: the last one is still going");
+    auto send = [&](int kind, int format, UINT side) { // after the frame: a folder picker may have to ask first
+        m.shelfSend = {id, kind, format, side, kind == sys::FileJob::kConvert ? std::wstring() : v.front, picks};
+        v.preview = 0;
+    };
     using S = sys::Shelf;
     auto copy = [&](S::CopyHow how, const wchar_t* done) {
         if (!m.shelf.Copy(id, how, picks)) return Toast(v, now, L"Couldn't copy that");
@@ -345,6 +382,15 @@ void Do(PageCtx& p, uint64_t id, Action a, const std::vector<size_t>& picks) {
         m.shelf.DropFiles(id, picks);
         v.picks.assign(m.shelf.Find(id) ? m.shelf.Find(id)->files.size() : 0, false);
         break;
+    case kSendCopy: send(sys::FileJob::kCopy, 0, 0); break;
+    case kSendMove: send(sys::FileJob::kMove, 0, 0); break;
+    case kSendZip: send(sys::FileJob::kZip, 0, 0); break;
+    case kConvertMenu: // the same menu, now the formats
+        v.menu = id;
+        v.convMenu = true;
+        v.menuSince = now;
+        break;
+    case kConvertTo: send(sys::FileJob::kConvert, arg % kSmaller, arg < kSmaller ? 0 : arg % kSmaller == sys::FileJob::kMp4 ? kSmallerVideo : kSmallerSide); break;
     case kClearHour:
     case kClearDay:
     case kClearAll: { // the filter and the search say what; pinned and noted cards always stay
@@ -370,51 +416,92 @@ void Menu(PageCtx& p, const D2D1_RECT_F& area) {
         static const wchar_t* const kNames[] = {L"everything", L"text", L"links", L"images", L"files", L"colours", L"code"};
         list = {{L"Last hour", kClearHour}, {L"Last 24 hours", kClearDay}, {L"Everything", kClearAll, true}};
         cap = std::wstring(L"Clears ") + kNames[(std::clamp)(v.filter, 0, 6)] + (p.m.shelfQuery.empty() ? L"" : L" found");
+    } else if (it && v.convMenu) { // what fits this kind of file, and only what windows can write here
+        using J = sys::FileJob;
+        int media = MediaKind(*it);
+        for (int f = 0; f < J::kFormats; ++f) {
+            if (!J::Fits(media, f) || !J::CanMake(f)) continue;
+            if (std::all_of(it->files.begin(), it->files.end(), [&](const sys::ShelfFile& sf) { return !sf.owned && J::FormatOf(sf.path) == f; })) continue; // already that: nothing to make
+            std::wstring name = J::FormatName(f);
+            if (media == J::kVideo && f >= J::kMp3) name += L", sound only";
+            if (media == J::kVideo && f == J::kGif) name += L", first minute";
+            list.push_back({name, kConvertTo, false, media == J::kVideo && f == J::kMp3, f});
+        }
+        if (media == J::kPicture && J::CanMake(kSmallerFormat))
+            list.push_back({L"Smaller JPG, " + std::to_wstring(kSmallerSide) + L" px", kConvertTo, false, true, kSmaller + kSmallerFormat});
+        if (media == J::kVideo && J::CanMake(J::kMp4)) list.push_back({L"Smaller MP4, 720p", kConvertTo, false, true, kSmaller + J::kMp4});
+        cap = media == J::kDocument ? L"Every page, at 300 dpi"
+              : media == J::kPicture && it->Stack() && J::CanMake(J::kPdf) ? L"Beside the originals; PDF makes one"
+                                                                            : L"Saved beside the originals";
     } else if (it) {
         list = Entries(p.m, *it);
     } else {
         v.menu = 0;
         return;
     }
-    float h = 2 * kMenuPad + (cap.empty() ? 0 : kMenuCap);
-    for (const Entry& e : list) h += kMenuRow + (e.gap ? kMenuSep : 0);
-    float x = v.clearMenu ? v.menuAt.x - kMenuW : v.menuAt.x, y = v.menuAt.y;
-    x = (std::clamp)(x, area.left, area.right - kMenuW);
-    if (y + h > area.bottom) y = (std::max)(area.top, v.clearMenu ? area.bottom - h : v.menuAt.y - h); // no room below: it opens upward
+    float head = 2 * kMenuPad + (cap.empty() ? 0 : kMenuCap + 6);
+    auto run = [&](size_t a, size_t b, float row) { // one column's rows; a hairline never starts a column
+        float s = 0;
+        for (size_t i = a; i < b; ++i) s += row + (list[i].gap && i != a ? kMenuSep : 0);
+        return s;
+    };
+    size_t n = list.size(), split = n; // past split: the second column
+    float room = Height(area), row = kMenuRow;
+    float h = head + run(0, n, row);
+    if (h > room && Width(area) >= 2 * kMenuW) { // too tall for the panel: side by side, split at the hairline nearest the middle
+        float best = h;
+        for (size_t i = 1; i < n; ++i)
+            if (list[i].gap && (std::max)(run(0, i, row), run(i, n, row)) + head < best) best = (std::max)(run(0, i, row), run(i, n, row)) + head, split = i;
+        h = best;
+    }
+    if (h > room) { // still too tall: the rows close up, never under kMenuRowMin
+        float rows = (float)(std::max)(split, n - split), seps = (std::max)(run(0, split, 0), split < n ? run(split, n, 0) : 0);
+        row = (std::max)(kMenuRowMin, (room - head - seps) / (std::max)(rows, 1.0f));
+        h = head + (std::max)(run(0, split, row), split < n ? run(split, n, row) : 0);
+    }
+    float bw = split < n ? 2 * kMenuW : kMenuW;
+    float x = v.clearMenu ? v.menuAt.x - bw : v.menuAt.x, y = v.menuAt.y;
+    x = (std::clamp)(x, area.left, (std::max)(area.left, area.right - bw));
+    if (y + h > area.bottom) y = (std::max)(area.top, v.clearMenu || v.menuAt.y - h < area.top ? area.bottom - h : v.menuAt.y - h); // no room below: upward, or bottom aligned
     float k = ui.SmoothFrom(Ui::Id("sh.menu.in", (int)(v.menu ^ (v.clearMenu ? 0x5A5A : 0))), 1, 0, w::kPopFade);
-    D2D1_RECT_F box = Rect(x, y + (1 - k) * 6, kMenuW, h);
+    D2D1_RECT_F box = Rect(x, y + (1 - k) * 6, bw, h);
     w::Pop(c, t, box, w::kPopRadius, k);
-    float ry = box.top + kMenuPad;
+    float top = box.top + kMenuPad, ry = top;
     if (!cap.empty()) {
         c.Text(cap, Rect(box.left + 14, ry, kMenuW - 28, kMenuCap - 4), Weight::Light, 11, t.textDim);
-        c.Text(L"pinned and noted stay", Rect(box.left + 14, ry + 13, kMenuW - 28, 12), Weight::Light, 9.5f, t.textLow);
+        if (v.clearMenu) c.Text(L"pinned and noted stay", Rect(box.left + 14, ry + 13, kMenuW - 28, 12), Weight::Light, 9.5f, t.textLow);
         ry += kMenuCap + 6;
+        top = ry;
     }
+    if (split < n) c.Line({box.left + kMenuW, box.top + 10}, {box.left + kMenuW, box.bottom - 10}, t.line, 1, false);
     int i = 0;
     for (const Entry& e : list) {
-        if (e.gap) {
-            c.Line({box.left + 12, ry + kMenuSep / 2}, {box.right - 12, ry + kMenuSep / 2}, t.line, 1, false);
+        bool second = (size_t)i >= split;
+        float left = box.left + (second ? kMenuW : 0);
+        if ((size_t)i == split) ry = top;
+        else if (e.gap) {
+            c.Line({left + 12, ry + kMenuSep / 2}, {left + kMenuW - 12, ry + kMenuSep / 2}, t.line, 1, false);
             ry += kMenuSep;
         }
-        D2D1_RECT_F row = Rect(box.left + 5, ry, kMenuW - 10, kMenuRow);
+        D2D1_RECT_F rowR = Rect(left + 5, ry, kMenuW - 10, row);
         uint32_t id = Ui::Id("sh.menu.row", i++);
-        Ui::Hit hit = ui.Button(id, row);
+        Ui::Hit hit = ui.Button(id, rowR);
         float hv = w::RowHover(ui, id, hit.hover);
-        if (hv > 0.01f) c.Fill(row, w::kRowRadius, (e.danger ? sheet::kDanger.Alpha(0.22f) : t.track).Alpha(hv));
-        c.Text(e.label, Inset(row, 10, 0), Weight::Regular, 12, e.danger ? sheet::kDanger : t.text);
+        if (hv > 0.01f) c.Fill(rowR, w::kRowRadius, (e.danger ? sheet::kDanger.Alpha(0.22f) : t.track).Alpha(hv));
+        c.Text(e.label, Inset(rowR, 10, 0), Weight::Regular, 12, e.danger ? sheet::kDanger : t.text);
         if (hit.clicked) {
             uint64_t target = v.menu;
             v.menu = 0;
-            v.clearMenu = false;
-            Do(p, target, e.act);
+            v.clearMenu = v.convMenu = false;
+            Do(p, target, e.act, {}, e.arg);
             return;
         }
-        ry += kMenuRow;
+        ry += row;
     }
     bool away = (ui.In().pressed || ui.RClick(area)) && !Inside(box, ui.In().mouse);
     if (away && ui.Now() != v.menuSince) { // a click anywhere else closes it
         v.menu = 0;
-        v.clearMenu = false;
+        v.clearMenu = v.convMenu = false;
     }
 }
 

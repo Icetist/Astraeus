@@ -25,6 +25,7 @@ constexpr float kNowH = 100, kArtBig = 64, kArtBigR = 14; // the card on top: th
 constexpr float kRowH2 = 46, kArtRow = 30, kArtRowR = 8; // a game in the list
 constexpr float kLine = 30; // a switch row
 constexpr float kSegH = 26;
+constexpr float kSegMinW = 230, kSegPad = 14, kSegLabelW = 96; // a choice row: at least this wide, this much room each side of a word, the label's share on the left
 constexpr float kBtnH = 28, kBtnW = 108;
 constexpr float kListHead = 34; // a list's title line and its buttons
 constexpr float kSideW = 340; // the settings column beside the list, when the panel is wide enough
@@ -81,7 +82,7 @@ constexpr float kNoteH = 34; // two short lines under the clip settings
 constexpr float kNoticeW = 600, kNoticeH = 300, kNoticeBtnW = 170, kMarkR = 18; // the page while recording is off
 constexpr float kClipBtnW = 104; // save clip, on the card on top
 constexpr float kChipW = 128; // the clip key's capture chip
-constexpr double kMbitAt1080[] = {6, 10, 16}; // light, balanced, high at 1080p60: for the memory estimate before recording
+constexpr double kMbitAt1080[] = {6, 10, 16, 25}; // light, balanced, high, max at 1080p60: for the disk estimate before recording
 constexpr double kAudioMbPerSec = 0.19; // the sound kept as plain samples
 
 History::Snap Snap(const Model& m) {
@@ -237,7 +238,7 @@ void InfoTip(Canvas& c, const Theme& t, const D2D1_RECT_F& area) { // drawn last
     for (int i = 0; i < 2; ++i) c.Text(tipLines[i], Rect(x + kTipPad, y + kTipPad - 3 + i * kTipLine, wide, kTipLine), Weight::Regular, 12, (i ? t.textDim : t.text).Alpha(tipFade));
 }
 
-float SettingsH() { return 30 + 4 * kLine + 8 + kLine + kSlideH + 3 * kLine + 12 + 8 + 12 * kLine + kPhraseRowH + kNoteH; } // the card's title, four switches, the sound's look, its volume, three switches; then clips: six choices, three switches, the phrase, three keys, a note
+float SettingsH() { return 30 + 4 * kLine + 8 + kLine + kSlideH + 3 * kLine + 12 + 8 + kSlideH + 4 + 11 * kLine + kPhraseRowH + kNoteH; } // the card's title, four switches, the sound's look, its volume, three switches; then clips: the length, five choices, three switches, the phrase, three keys, a note
 
 void NameField(Ui& ui, const Theme& t, Model& m, const D2D1_RECT_F& r);
 
@@ -289,23 +290,39 @@ void Settings(PageCtx& p, const D2D1_RECT_F& r) {
     bool rec = on;
     auto choice = [&](const char* id, const wchar_t* label, const wchar_t* const* names, int n, int cur) { // a label left, its choices right
         c.Text(label, Rect(in.left, y, 90, kLine), Weight::Regular, 11.5f, rec ? t.text : t.textLow);
-        float w = (std::min)(230.0f, Width(in) - 96);
+        float widest = 0;
+        for (int i = 0; i < n; ++i) widest = (std::max)(widest, c.Measure(names[i], Weight::Medium, 11.5f));
+        float w = (std::min)((std::max)(kSegMinW, n * (widest + 2 * kSegPad)), Width(in) - kSegLabelW); // every option with room round its word: the lit one never hugs its text
         int pick = Segmented(ui, t, id, Rect(in.right - w, y + (kLine - kSegH) / 2, w, kSegH), names, n, cur, rec);
         y += kLine;
         return pick;
     };
-    const wchar_t* lengths[] = {L"15 s", L"30 s", L"1 min", L"2 min"};
-    int at = (int)(std::find(std::begin(Model::kClipSecs), std::end(Model::kClipSecs), m.clipSecs) - std::begin(Model::kClipSecs));
-    if (int got = choice("gm.clip.len", L"Length", lengths, 4, at); got >= 0) m.SetPref(m.clipSecs, L"ClipSeconds", Model::kClipSecs[got]);
-    const wchar_t* qualities[] = {L"Light", L"Balanced", L"High"};
-    if (int got = choice("gm.clip.q", L"Quality", qualities, 3, m.clipQuality); got >= 0) m.SetPref(m.clipQuality, L"ClipQuality", got);
+    { // the length on a slider, fifteen seconds to thirty minutes: set when it's let go, so the recorder starts again once, not on every step
+        constexpr int kSteps = (int)std::size(Model::kClipSecs);
+        static float drag = -1; // where the slider is while it's held
+        int at = (int)(std::find(std::begin(Model::kClipSecs), std::end(Model::kClipSecs), m.clipSecs) - std::begin(Model::kClipSecs));
+        float pos = drag >= 0 ? drag : (float)at / (kSteps - 1);
+        int shown = (int)std::lround(pos * (kSteps - 1));
+        int mb = (int)std::lround((kMbitAt1080[m.clipQuality] / 8 + kAudioMbPerSec) * Model::kClipSecs[shown]);
+        std::wstring value = Model::ClipSpan(Model::kClipSecs[shown]) + L"  ·  " + (mb >= 1024 ? std::to_wstring((mb + 512) / 1024) + L" GB" : std::to_wstring(mb) + L" MB"); // short: it shares the row with the label
+        bool released = false;
+        if (sheet::Knob(ui, t, Ui::Id("gm.clip.len"), Rect(in.left, y, Width(in), sheet::kSlideH), L"Length kept on disk", value, pos, rec, released, 1.0f / (kSteps - 1))) drag = pos;
+        if (released && drag >= 0) {
+            m.SetPref(m.clipSecs, L"ClipSeconds", Model::kClipSecs[(int)std::lround(drag * (kSteps - 1))]);
+            drag = -1;
+        }
+        y += sheet::kSlideH + 4;
+    }
+    const wchar_t* qualities[] = {L"Light", L"Balanced", L"High", L"Max"};
+    if (int got = choice("gm.clip.q", L"Quality", qualities, Model::kClipQualities, m.clipQuality); got >= 0) m.SetPref(m.clipQuality, L"ClipQuality", got);
     const wchar_t* afters[] = {L"Off", L"5 s", L"10 s"};
     int afterAt = (int)(std::find(std::begin(Model::kClipAfters), std::end(Model::kClipAfters), m.clipAfter) - std::begin(Model::kClipAfters));
     float afterY = y;
     if (int got = choice("gm.clip.after", L"After the key", afters, 3, afterAt); got >= 0) m.SetPref(m.clipAfter, L"ClipAfter", Model::kClipAfters[got]);
     InfoDot(ui, t, {in.left + c.Measure(L"After the key", Weight::Regular, 11.5f) + kInfoR + 8, afterY + kLine / 2}, "gm.info.after", kAfterLines);
-    const wchar_t* rates[] = {L"30 fps", L"60 fps"};
-    if (int got = choice("gm.clip.fps", L"Frame rate", rates, 2, m.clipFps == 30 ? 0 : 1); got >= 0) m.SetPref(m.clipFps, L"ClipFps", got ? 60 : 30);
+    const wchar_t* rates[] = {L"30 fps", L"60 fps", L"120 fps"};
+    int fpsAt = (int)(std::find(std::begin(Model::kClipFpss), std::end(Model::kClipFpss), m.clipFps) - std::begin(Model::kClipFpss));
+    if (int got = choice("gm.clip.fps", L"Frame rate", rates, (int)std::size(Model::kClipFpss), fpsAt); got >= 0) m.SetPref(m.clipFps, L"ClipFps", Model::kClipFpss[got]);
     const wchar_t* sizes[] = {L"Game's", L"1440p", L"1080p", L"720p"};
     int sizeAt = (int)(std::find(std::begin(Model::kClipHeights), std::end(Model::kClipHeights), m.clipHeight) - std::begin(Model::kClipHeights));
     if (int got = choice("gm.clip.size", L"Size", sizes, 4, sizeAt); got >= 0) m.SetPref(m.clipHeight, L"ClipHeight", Model::kClipHeights[got]); // only ever scaled down
@@ -360,8 +377,8 @@ void Settings(PageCtx& p, const D2D1_RECT_F& r) {
     else if (!m.clipWhy.empty()) note = m.clipWhy;
     else if (m.field == Model::kFieldClipPhrase) note = L"Up to two short words after Astra, then Enter. Esc keeps the old ones";
     else if (rec && m.clipVoice && !m.PhraseWhy().empty()) note = m.PhraseWhy();
-    else if (m.clip) note = L"Only the game's window is recorded. Holding " + std::to_wstring((int)std::lround(m.clip->Bytes() / 1048576.0)) + L" MB" + (m.clip->HardwareEncoder() ? L"" : L", encoded by the processor");
-    else note = L"Only the game's window is recorded, never the screen. About " + std::to_wstring((int)std::lround((kMbitAt1080[m.clipQuality] / 8 + kAudioMbPerSec) * m.ClipKeep())) + L" MB of memory while playing";
+    else if (m.clip) note = L"Only the game's window is recorded. " + std::to_wstring((int)std::lround(m.clip->Bytes() / 1048576.0)) + L" MB kept on disk" + (m.clip->HardwareEncoder() ? L"" : L", encoded by the processor");
+    else note = L"Only the game's window is recorded, never the screen. About " + std::to_wstring((int)std::lround((kMbitAt1080[m.clipQuality] / 8 + kAudioMbPerSec) * m.ClipKeep())) + L" MB of disk while playing";
     sub = L"Saved to Videos\\Astraeus, a folder for each game";
     bool bad = m.clipKeyClash || !m.clipWhy.empty() || (rec && m.clipVoice && !m.PhraseWhy().empty() && m.field != Model::kFieldClipPhrase && !m.clipKeyWhich);
     c.Text(note, Rect(in.left, y + 2, Width(in), 16), Weight::Light, 11, bad ? kDanger : t.textDim);
@@ -552,9 +569,9 @@ void GameMenu(PageCtx& p) { // right-click on a game: drawn last, over everythin
         menuFor.clear();
         return;
     }
-    enum { kClips, kCover, kRename, kRecord, kNotGame, kItems };
+    enum { kClips, kCover, kOwn, kRename, kRecord, kNotGame, kItems };
     bool off = m.clipsOff.count(g->id) != 0;
-    const wchar_t* labels[] = {L"Recordings", L"Get its cover again", L"Rename", off ? L"Record this game" : L"Don't record this game", L"Not a game"};
+    const wchar_t* labels[] = {L"Recordings", L"Get its cover again", L"Use my own picture…", L"Rename", off ? L"Record this game" : L"Don't record this game", L"Not a game"};
     float h = 2 * kMenuPad + (float)kItems * kMenuRow;
     float x = (std::clamp)(menuAt.x, p.area.left, p.area.right - kMenuW), y = menuAt.y;
     if (y + h > p.area.bottom) y = (std::max)(p.area.top, menuAt.y - h); // no room below: it opens upward
@@ -575,6 +592,7 @@ void GameMenu(PageCtx& p) { // right-click on a game: drawn last, over everythin
         if (i == kClips) OpenRecordings(pick.name);
         else if (i == kRecord) m.ClipOff(pick.id, !off);
         else if (i == kCover) m.games.Refetch(pick);
+        else if (i == kOwn) PostMessageW(m.notify, WM_APP_GAMEPICK, GameLog::kPickCover, (LPARAM) new std::wstring(pick.id)); // the picker is modal: after the frame
         else if (i == kRename) m.field = Model::kFieldGameName, m.gameNaming = pick.id, m.fieldEdit = pick.name;
         else m.games.Forget(pick);
         return;
@@ -645,9 +663,9 @@ void Notice(PageCtx& p) { // recording off: what the page is for, what it costs,
     c.Text(L"Record your games", Rect(card.left, y, w, 24), Weight::Semi, 17, t.text, Align::Center);
     y += 34;
     int mb = (int)std::lround((kMbitAt1080[m.clipQuality] / 8 + kAudioMbPerSec) * m.clipSecs);
-    const std::wstring lines[] = {L"This page notices the games you play, and keeps the last " + std::to_wstring(m.clipSecs) + L" seconds",
-                                  L"of each in memory, so a shortcut can save it as a clip.",
-                                  L"While a game runs that's about " + std::to_wstring(mb) + L" MB of memory and a little of the graphics card.",
+    const std::wstring lines[] = {L"This page notices the games you play, and keeps the last " + Model::ClipSpan(m.clipSecs),
+                                  L"of each in a temporary file, so a shortcut can save it as a clip.",
+                                  L"While a game runs that's about " + std::to_wstring(mb) + L" MB of disk and a little of the graphics card.",
                                   L"With no game open, nothing runs. Only the game's window is ever recorded,",
                                   L"never the rest of your screen, and nothing leaves this PC."};
     for (const auto& line : lines) {

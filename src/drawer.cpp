@@ -131,6 +131,7 @@ bool Drawer::Create(HINSTANCE instance) {
     desk = std::make_unique<DeskPill>(model);
     if (desk->Create()) {
         desk->onOpen = [this] { Open(); };
+        desk->onDrag = [this] { DropEnter(); }; // a file dragged over it: down onto the shelf
         desk->onEdit = [this] { DeskEdit(); };
         desk->onDone = [this] {
             SyncHide();
@@ -466,7 +467,7 @@ void Drawer::SyncStay() {
         return;
     }
     bool always = Stays();
-    if (always && !island && !peeking && !alarmBanner && !dragging && !hidden && !stage && !studio && spring.value <= 0.5f) ShowIsland(); // the pill comes back by itself; not over the clip studio
+    if (always && !island && !peeking && !alarmBanner && !dragging && !hidden && !stage && !studio && !shotPick && !shotEdit && spring.value <= 0.5f) ShowIsland(); // the pill comes back by itself; not over the clip studio or a capture
     else if (!always && stayWasAlways && island && !MouseIn()) Close(); // always was just turned off, or an app came under it
     stayWasAlways = always;
     SyncReserve();
@@ -487,6 +488,7 @@ void Drawer::Answer() {
 }
 
 void Drawer::OnSecond() {
+    RecTick(); // a recording's chip counts up
     if (!eco && wantH <= kStrip + 0.01f && GetTickCount64() - bornAt >= kWarmMs) sys::SetEco(eco = true); // the launch rush is over: closed, it goes back to the efficient cores
     if (alarmBanner && (drinkAsk || meetAsk)) {
         constexpr int64_t kMeetAfterSec = 120; // a meeting's banner goes this long after it started
@@ -587,7 +589,7 @@ bool Drawer::Peek(const std::wstring& title, const std::wstring& detail, int ico
         SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     }
     peekLevel = -1; // a notice, not the hud's bar
-    peekLive = false, peekFile.clear(); // a download's pill says so after
+    peekLive = false, peekFile.clear(), peekShot.clear(), peekRec.clear(); // a download's pill says so after
     peekIcon = icon;
     peekTitle = title;
     peekDetail = detail;
@@ -613,6 +615,7 @@ constexpr int kGameCueDelayMs = 1500; // the start sound waits for the game's ow
 void Drawer::ClipStarted(int secs) {
     const GameLog::Session& s = model.games.Now();
     model.clipSavedAt = GetTickCount64();
+    ++model.clipsSaving; // ClipDone answers every one, written or not
     sys::cues::Play(sys::cues::kClipSaved, model.cueStyle, model.cueVol); // always: in a game the pill may not be seen
     std::wstring span = secs >= 60 && secs % 60 == 0 ? std::to_wstring(secs / 60) + L" min" : std::to_wstring(secs) + L" s";
     Peek(model.clipAfter ? L"Clip on its way" : L"Clip saved", (model.clipAfter ? L"Recording " + std::to_wstring(model.clipAfter) + L" s more, then " : L"The last ") + span + L" of " + (s.name.empty() ? std::wstring(L"the game") : s.name),
@@ -620,6 +623,7 @@ void Drawer::ClipStarted(int secs) {
 }
 
 void Drawer::ClipDone(bool saved, const std::wstring& text) {
+    model.clipsSaving = (std::max)(model.clipsSaving - 1, 0);
     if (saved) { // already heard and seen when the key was pressed: the file is just counted now
         model.games.AddClip();
         model.lastClip = text;
@@ -690,7 +694,7 @@ void Drawer::DownloadNews(bool finished) {
 }
 
 bool Drawer::AskMeet(const sys::cal::Event& ev) {
-    if (alarmBanner || opened || peeking || dragging || stage || studio || UnderFullscreen() || Unseen() || model.alarms.Ringing() || !EnsureDev()) return false; // busy, away, or something else has the screen: asked again shortly
+    if (alarmBanner || opened || peeking || dragging || stage || studio || shotPick || shotEdit || UnderFullscreen() || Unseen() || model.alarms.Ringing() || !EnsureDev()) return false; // busy, away, or something else has the screen: asked again shortly
     drinkAsk = false, meetAsk = true;
     meetNow = ev;
     meetShown = -1;
@@ -722,7 +726,7 @@ void Drawer::MeetCheck() {
 }
 
 bool Drawer::AskDrink() {
-    if (alarmBanner || opened || peeking || dragging || stage || studio || UnderFullscreen() || Unseen() || model.alarms.Ringing() || !EnsureDev()) return false; // busy, away, or something else has the screen
+    if (alarmBanner || opened || peeking || dragging || stage || studio || shotPick || shotEdit || UnderFullscreen() || Unseen() || model.alarms.Ringing() || !EnsureDev()) return false; // busy, away, or something else has the screen
     drinkAsk = true;
     drinkAt = GetTickCount64();
     BannerDown();
@@ -944,6 +948,10 @@ LRESULT Drawer::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_TIMER:
         KillTimer(hwnd, wp); // all timers are one-shot
+        if (wp == kCapTimer) { // the panel has gone, or a screenshot's delay ran out: the screens are caught now
+            CapGrab();
+            return 0;
+        }
         if (wp == kFollowTimer) { // open, every screen mode: the cursor crossed to another screen, the panel goes with it
             POINT pt;
             GetCursorPos(&pt);
@@ -1060,6 +1068,14 @@ LRESULT Drawer::Handle(UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         if (!opened && model.keyOnly) return 0; // only the shortcut opens it: a click on the strip, the pill or a notification does nothing
+        if (peeking && !opened && (!peekShot.empty() || !peekRec.empty())) { // a capture's pill: the picture into the editor, the recording into the studio
+            std::wstring shot = peekShot, rec = peekRec;
+            peekShot.clear(), peekRec.clear();
+            Close();
+            if (!shot.empty()) OpenShot(shot);
+            else OpenStudio(rec);
+            return 0;
+        }
         if (peeking && !opened && !peekFile.empty()) { // a finished download's pill: its file, picked out in its folder
             std::wstring arg = L"/select,\"" + peekFile + L"\"";
             ShellExecuteW(nullptr, L"open", L"explorer.exe", arg.c_str(), nullptr, SW_SHOWNORMAL);
@@ -1215,6 +1231,20 @@ LRESULT Drawer::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         ClipDone(wp == 1, text ? *text : std::wstring());
         return 0;
     }
+    case WM_APP_STUDIOSAVED: { // the clip studio was left while it saved: its news comes here
+        std::unique_ptr<std::wstring> text(reinterpret_cast<std::wstring*>(lp)); // ours to free
+        std::wstring said = text ? *text : std::wstring();
+        model.clipsSaving = (std::max)(model.clipsSaving - 1, 0);
+        ++model.clipsEpoch;
+        if (wp == 2) { // a small copy for a chat: onto the clipboard from here, as the studio would have
+            bool copied = sys::clips::Copy(hwnd, said);
+            Peek(copied ? L"Small copy ready" : L"It couldn't be copied", copied ? L"Copied. Paste it into Discord" : L"Open the clip again to try once more", glyph::Pad, Model::kPgGames);
+        } else {
+            Peek(wp ? L"Clip saved" : L"Clip not saved", said, glyph::Pad, Model::kPgGames);
+        }
+        if (opened && page == Model::kPgGames) Redraw();
+        return 0;
+    }
     case WM_APP_PHRASE: // the phrase was heard: as the shortcut does, with its sound and pill
         if (model.clip && !model.clip->Paused()) model.ClipSave();
         return 0;
@@ -1233,6 +1263,13 @@ LRESULT Drawer::Handle(UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_APP_DOWNLOADS: DownloadNews(wp == 1); return 0;
     case WM_APP_GAMEPICK: { // after the frame: the picker is modal
+        if (wp == GameLog::kPickCover) { // a game's own cover: lparam its id
+            std::unique_ptr<std::wstring> id(reinterpret_cast<std::wstring*>(lp));
+            std::wstring file = GameLog::PickPicture(hwnd);
+            if (!file.empty() && !model.games.OwnCover(*id, file)) Peek(L"That picture couldn't be used", L"Pick a JPG, PNG, WebP, BMP or GIF under 20 MB", glyph::Close);
+            Redraw();
+            return 0;
+        }
         std::wstring exe = GameLog::PickProgram(hwnd);
         if (!exe.empty()) model.games.Mark(exe);
         Redraw();
@@ -1330,9 +1367,12 @@ LRESULT Drawer::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         else DeskEdit((int)lp);
         return 0;
     case kShelfMsg:
-        if (wp == 1) ShelfPaste();
+        if (wp == 2) ShelfSend();
+        else if (wp == 1) ShelfPaste();
         else ShelfOut();
         return 0;
+    case WM_APP_FILEJOB: FileJobNews(); return 0;
+    case WM_APP_CAPKEY: CapKey(wp, lp); return 0;
     case WM_CHAR: // only reaches us while a field holds the keyboard
         typedAt = Seconds();
         if (model.setSearch) { // settings' search
@@ -1905,5 +1945,17 @@ void Drawer::Frame() {
     if (model.studioAsk) PostMessageW(hwnd, kDeskEditMsg, model.studioAsk, 0), model.studioAsk = Model::kStudioNone;
     if (model.shelfDrag) PostMessageW(hwnd, kShelfMsg, 0, 0); // the drag runs its own loop: never inside a frame
     if (model.shelfPaste) PostMessageW(hwnd, kShelfMsg, 1, 0); // nor a paste: it hands the keyboard around
+    if (model.shelfSend.id) PostMessageW(hwnd, kShelfMsg, 2, 0); // nor a send: the folder picker is modal
+    CapSync();
+    if (model.capAsk) { // the capture page's buttons: after the frame, as they take the screen
+        int ask = model.capAsk;
+        model.capAsk = Model::kCapNone;
+        CapAsk(ask);
+    }
+    if (!model.capOpen.empty()) {
+        std::wstring path = std::move(model.capOpen);
+        model.capOpen.clear();
+        OpenShot(path);
+    }
 }
 

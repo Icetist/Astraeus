@@ -1,8 +1,9 @@
 // The clip recorder. Windows' capture of one window (never the screen: only the game ends up in a clip) hands frames to the gpu,
 // where they're cropped to the game's own area, scaled and turned into nv12, then the hardware h.264 encoder packs them. What
-// comes out is kept in memory, the last stretch only, whole groups of pictures at a time. The sound is the game's own (or all
-// but astraeus', so its own cues never land in a clip), caught by windows' per-process loopback and kept as plain samples.
-// Saving copies the kept video into an mp4 as it is, no second encode, and encodes the sound to aac on the way.
+// comes out goes into a temp file written round and round, so thirty minutes cost disk, not memory; only where each picture
+// sits is kept in memory, the last stretch only, whole groups of pictures at a time. The sound is the game's own (or all but
+// astraeus', so its own cues never land in a clip), caught by windows' per-process loopback and kept as plain samples beside
+// it. Saving reads the stretch back into an mp4 as it is, no second encode, and encodes the sound to aac on the way.
 #include "sys_clip.h"
 
 #include <audioclient.h>
@@ -72,8 +73,12 @@ constexpr int kInViews = 4; // the capture's own buffers, each read through a vi
 constexpr int kDrainMax = 16; // outputs taken after one cpu-encoded picture, at most
 constexpr int kCropEveryMs = 500; // the game's area inside its window, looked up again this often
 constexpr UINT kMaxSide = 4096; // the encoders' limit
-constexpr double kBitsPerPixel[] = {0.048, 0.08, 0.13}; // light, balanced, high: about 6, 10 and 16 mbit/s at 1080p60
+constexpr double kBitsPerPixel[] = {0.048, 0.08, 0.13, 0.2}; // light, balanced, high, max: about 6, 10, 16 and 25 mbit/s at 1080p60
+constexpr int kQualities = (int)(sizeof kBitsPerPixel / sizeof kBitsPerPixel[0]);
 constexpr UINT kMinBitrate = 2000000;
+constexpr uint64_t kPcmPerSec = kRate * kChannels * kBits / 8; // a second of plain sound
+constexpr int kRingSlackSecs = 30; // room past the longest clip: a save reads the oldest while new keeps arriving
+constexpr uint64_t kRingRoom = 125; // percent of the average rate: a busy scene's bitrate runs over it
 
 LONGLONG Now() { // the same clock windows stamps the sound with
     static const LONGLONG freq = [] { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return f.QuadPart; }();
@@ -82,8 +87,64 @@ LONGLONG Now() { // the same clock windows stamps the sound with
     return (LONGLONG)((double)c.QuadPart * kSec / freq);
 }
 
-struct Packet {
-    std::shared_ptr<const std::vector<BYTE>> bytes; // shared with a save, never copied
+class Ring { // what's kept, in one temp file written round and round: windows' cache holds the newest, the disk the rest, so minutes cost no memory
+public:
+    Ring() = default;
+    Ring(const Ring&) = delete;
+    Ring& operator=(const Ring&) = delete;
+    ~Ring() {
+        if (h != INVALID_HANDLE_VALUE) CloseHandle(h); // gone with the handle: nothing is left behind, even after a crash's restart
+    }
+    bool Open(uint64_t want) {
+        wchar_t dir[MAX_PATH] = {};
+        if (!GetTempPathW(MAX_PATH, dir)) return false;
+        ULARGE_INTEGER free = {};
+        if (GetDiskFreeSpaceExW(dir, &free, nullptr, nullptr) && free.QuadPart > kDiskSpare) want = (std::min)(want, (free.QuadPart - kDiskSpare) / 2); // never fills the disk: a shorter stretch is kept instead
+        cap = (std::max)(want, kRingMin);
+        wchar_t name[MAX_PATH] = {};
+        swprintf_s(name, L"%sastraeus-replay-%lu-%llu.bin", dir, GetCurrentProcessId(), (unsigned long long)GetTickCount64());
+        h = CreateFileW(name, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, CREATE_ALWAYS,
+                        FILE_ATTRIBUTE_TEMPORARY | FILE_ATTRIBUTE_HIDDEN | FILE_FLAG_DELETE_ON_CLOSE, nullptr); // temporary: kept in memory while there's room
+        return h != INVALID_HANDLE_VALUE;
+    }
+    uint64_t Put(const void* p, size_t n) { // where it went, counted from the very first byte; another thread may read meanwhile
+        uint64_t at = written.fetch_add(n); // claimed first: a reader of what this overwrites sees it's gone
+        Io(at, (BYTE*)p, n, true);
+        return at;
+    }
+    bool Get(uint64_t at, void* p, size_t n) const { // false: written over since
+        if (Gone(at, n)) return false;
+        bool ok = Io(at, (BYTE*)p, n, false);
+        return ok && !Gone(at, n);
+    }
+    bool Gone(uint64_t at, size_t n) const { // its place taken by newer, or never written
+        uint64_t w = written.load();
+        return w > at + cap || at + n > w;
+    }
+    uint64_t Cap() const { return cap; }
+    uint64_t Used() const { return (std::min)(written.load(), cap); }
+
+private:
+    bool Io(uint64_t at, BYTE* p, size_t n, bool write) const {
+        while (n) {
+            uint64_t pos = at % cap;
+            DWORD part = (DWORD)(std::min)((uint64_t)n, cap - pos), done = 0; // round the end of the file to its start
+            OVERLAPPED o = {};
+            o.Offset = (DWORD)pos, o.OffsetHigh = (DWORD)(pos >> 32);
+            if (!(write ? WriteFile(h, p, part, &done, &o) : ReadFile(h, p, part, &done, &o)) || done != part) return false;
+            at += part, p += part, n -= part;
+        }
+        return true;
+    }
+    static constexpr uint64_t kRingMin = 64ull << 20, kDiskSpare = 2ull << 30;
+    HANDLE h = INVALID_HANDLE_VALUE;
+    uint64_t cap = kRingMin;
+    std::atomic<uint64_t> written{0};
+};
+
+struct Packet { // a picture's bytes are in the ring; this says where
+    uint64_t pos = 0;
+    uint32_t len = 0;
     LONGLONG at = 0, dur = 0; // now() clock
     bool key = false;
 };
@@ -91,6 +152,14 @@ struct Packet {
 struct Chunk { // sound as it came
     LONGLONG at = 0;
     std::vector<int16_t> pcm; // interleaved
+};
+
+struct Sound { // a chunk of sound kept: in the ring, unless it was silence
+    LONGLONG at = 0;
+    uint64_t pos = 0;
+    uint32_t frames = 0;
+    bool silent = false;
+    LONGLONG End() const { return at + (LONGLONG)frames * kSec / kRate; }
 };
 
 std::vector<BYTE> SequenceHeader(const std::vector<BYTE>& frame) { // h.264's sps and pps out of a keyframe, start codes and all, when the encoder doesn't say
@@ -154,7 +223,7 @@ private:
     void Keep(Packet&& p);
     void AudioLoop(DWORD pid);
     void MicLoop();
-    void KeepSound(std::deque<Chunk>& into, Chunk&& c);
+    void KeepSound(std::deque<Sound>& into, Chunk&& c);
     void Stop();
     std::shared_ptr<struct Snapshot> TakeSnap(int secs); // what a save writes, copied out under the lock
     std::mutex saveMu; // saves still waiting out their seconds after the press
@@ -209,10 +278,10 @@ private:
     std::deque<ComPtr<IMFSample>> waiting;
 
     mutable std::mutex keepMu; // what's kept, shared with saves
+    std::shared_ptr<Ring> ring = std::make_shared<Ring>(); // shared with saves: one still writing outlives the recorder
     std::deque<Packet> video;
-    std::deque<Chunk> audio, mic; // the game's sound, and the microphone's
+    std::deque<Sound> audio, mic; // the game's sound, and the microphone's
     std::vector<BYTE> header;
-    size_t videoBytes = 0, audioBytes = 0;
 
     std::thread encoder, listener, micListener;
 };
@@ -419,7 +488,7 @@ void Impl::Size(int maxHeight) {
     if (maxHeight > 0 && h > (UINT)maxHeight) w = (UINT)((double)w * maxHeight / h), h = (UINT)maxHeight; // scaled down, never up
     double fit = (std::min)(1.0, (double)kMaxSide / (std::max)(w, h));
     width = (std::max)((UINT)(w * fit) & ~1u, 2u), height = (std::max)((UINT)(h * fit) & ~1u, 2u); // nv12 halves both sides
-    bitrate = (std::max)(kMinBitrate, (UINT)(kBitsPerPixel[(std::clamp)(opt.quality, 0, 2)] * width * height * opt.fps));
+    bitrate = (std::max)(kMinBitrate, (UINT)(kBitsPerPixel[(std::clamp)(opt.quality, 0, kQualities - 1)] * width * height * opt.fps));
 }
 
 bool Impl::Begin(HWND game, DWORD pid, std::wstring& why) {
@@ -444,6 +513,8 @@ bool Impl::Begin(HWND game, DWORD pid, std::wstring& why) {
         D3D11_TEXTURE2D_DESC d{width, height, 1, 1, DXGI_FORMAT_NV12, {1, 0}, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0};
         if (FAILED(dev->CreateTexture2D(&d, nullptr, &staging))) return why = L"The graphics card couldn't make room for recording", false;
     }
+    uint64_t perSec = bitrate / 8 + (opt.audio > 0 ? kPcmPerSec : 0) + (opt.mic ? kPcmPerSec : 0);
+    if (!ring->Open(perSec * (uint64_t)(opt.keepSecs + kRingSlackSecs) * kRingRoom / 100)) return why = L"There's no room on the disk to keep a recording", false;
     if (!Capture(game)) return why = L"Windows won't let this game's window be recorded", false;
     encoder = std::thread([this] { EncodeLoop(); });
     if (opt.audio > 0) listener = std::thread([this, pid] { AudioLoop(opt.audio == 1 ? pid : GetCurrentProcessId()); });
@@ -563,10 +634,6 @@ HRESULT Impl::TakeOutput() {
     DWORD len = 0;
     if (FAILED(sample->ConvertToContiguousBuffer(&buf)) || FAILED(buf->Lock(&data, nullptr, &len))) return E_FAIL;
     Packet p;
-    p.bytes = std::make_shared<const std::vector<BYTE>>(data, data + len);
-    buf->Unlock();
-    sample->GetSampleTime(&p.at);
-    sample->GetSampleDuration(&p.dur);
     p.key = MFGetAttributeUINT32(sample.Get(), MFSampleExtension_CleanPoint, FALSE) != 0;
     if (p.key && header.empty()) {
         ComPtr<IMFMediaType> t;
@@ -576,10 +643,15 @@ HRESULT Impl::TakeOutput() {
             h.resize(size);
             t->GetBlob(MF_MT_MPEG_SEQUENCE_HEADER, h.data(), size, nullptr);
         }
-        if (h.empty()) h = SequenceHeader(*p.bytes);
+        if (h.empty()) h = SequenceHeader(std::vector<BYTE>(data, data + len));
         std::lock_guard<std::mutex> lock(keepMu);
         header = std::move(h);
     }
+    p.pos = ring->Put(data, len); // straight from the encoder's buffer to the ring: never copied in memory
+    p.len = len;
+    buf->Unlock();
+    sample->GetSampleTime(&p.at);
+    sample->GetSampleDuration(&p.dur);
     Keep(std::move(p));
     return S_OK;
 }
@@ -587,16 +659,16 @@ HRESULT Impl::TakeOutput() {
 void Impl::Keep(Packet&& p) {
     std::lock_guard<std::mutex> lock(keepMu);
     if (video.empty() && !p.key) return; // a kept stretch always opens on a keyframe
-    videoBytes += p.bytes->size();
     video.push_back(std::move(p));
     LONGLONG keep = (LONGLONG)opt.keepSecs * kSec + kKeepExtra, newest = video.back().at;
-    for (;;) { // whole groups of pictures leave the front, once the next group alone still covers the longest clip
+    for (;;) { // whole groups of pictures leave the front, once the next group alone still covers the longest clip, or once the ring wrote over them
         size_t next = 1;
         while (next < video.size() && !video[next].key) ++next;
-        if (next >= video.size() || newest - video[next].at < keep) break;
-        for (size_t i = 0; i < next; ++i) videoBytes -= video[i].bytes->size();
+        if (next >= video.size() || (newest - video[next].at < keep && !ring->Gone(video.front().pos, video.front().len))) break;
         video.erase(video.begin(), video.begin() + (ptrdiff_t)next);
     }
+    while (!audio.empty() && !audio.front().silent && ring->Gone(audio.front().pos, (size_t)audio.front().frames * kChannels * sizeof(int16_t))) audio.pop_front();
+    while (!mic.empty() && !mic.front().silent && ring->Gone(mic.front().pos, (size_t)mic.front().frames * kChannels * sizeof(int16_t))) mic.pop_front();
 }
 
 void Impl::EncodeLoop() {
@@ -733,17 +805,20 @@ void Impl::AudioLoop(DWORD pid) {
     CoUninitialize();
 }
 
-void Impl::KeepSound(std::deque<Chunk>& into, Chunk&& c) {
+void Impl::KeepSound(std::deque<Sound>& into, Chunk&& c) {
+    Sound s;
+    s.at = c.at;
+    s.frames = (uint32_t)(c.pcm.size() / kChannels);
+    s.silent = std::all_of(c.pcm.begin(), c.pcm.end(), [](int16_t v) { return v == 0; }); // silence costs no disk
+    if (!s.silent) s.pos = ring->Put(c.pcm.data(), c.pcm.size() * sizeof(int16_t)); // off the lock: the ring takes writers side by side
     std::lock_guard<std::mutex> lock(keepMu);
     if (!into.empty()) { // windows' timestamps wobble: a chunk that nearly follows on is laid right after the last, so nothing overlaps or clicks
-        const Chunk& b = into.back();
-        LONGLONG end = b.at + (LONGLONG)(b.pcm.size() / kChannels) * kSec / kRate;
-        if (c.at > end - kSnapAudio && c.at < end + kSnapAudio) c.at = end;
+        LONGLONG end = into.back().End();
+        if (s.at > end - kSnapAudio && s.at < end + kSnapAudio) s.at = end;
     }
-    audioBytes += c.pcm.size() * sizeof(int16_t);
-    into.push_back(std::move(c));
+    into.push_back(s);
     LONGLONG keep = (LONGLONG)opt.keepSecs * kSec + 2 * kKeepExtra;
-    while (!into.empty() && into.back().at - into.front().at > keep) audioBytes -= into.front().pcm.size() * sizeof(int16_t), into.pop_front();
+    while (!into.empty() && into.back().at - into.front().at > keep) into.pop_front();
 }
 
 void Impl::MicLoop() { // the default microphone, turned by windows into the same 48 khz stereo the game's sound is kept in
@@ -790,7 +865,6 @@ void Impl::Pause(bool on) {
     paused = on;
     std::lock_guard<std::mutex> lock(keepMu);
     video.clear(), audio.clear(), mic.clear(); // nothing from before the pause joins what comes after
-    videoBytes = audioBytes = 0;
     if (!on) forceKey = true;
 }
 
@@ -804,19 +878,17 @@ bool Impl::Follow(HWND w) {
     return alive;
 }
 
-size_t Impl::Bytes() const {
-    std::lock_guard<std::mutex> lock(keepMu);
-    return videoBytes + audioBytes;
-}
+size_t Impl::Bytes() const { return (size_t)ring->Used(); }
 
 double Impl::Seconds() const {
     std::lock_guard<std::mutex> lock(keepMu);
     return video.empty() ? 0 : (double)(video.back().at + video.back().dur - video.front().at) / kSec;
 }
 
-struct Snapshot { // what one save writes, copied out so recording goes on meanwhile
+struct Snapshot { // what one save writes: where it all is in the ring, copied out so recording goes on meanwhile
+    std::shared_ptr<Ring> ring;
     std::vector<Packet> video;
-    std::vector<Chunk> audio, mic;
+    std::vector<Sound> audio, mic;
     std::vector<BYTE> header;
     UINT width = 0, height = 0, bitrate = 0;
     int fps = 60;
@@ -827,9 +899,10 @@ bool Write(const Snapshot& s, const std::wstring& path, std::wstring& why) {
     if (s.video.empty()) return why = L"Nothing recorded yet", false;
     LONGLONG start = s.video.front().at, end = s.video.back().at + s.video.back().dur;
     ComPtr<IMFAttributes> attr;
-    MFCreateAttributes(&attr, 2);
+    MFCreateAttributes(&attr, 3);
     attr->SetUINT32(MF_SINK_WRITER_DISABLE_THROTTLING, TRUE);
     attr->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE);
+    attr->SetGUID(MF_TRANSCODE_CONTAINERTYPE, MFTranscodeContainerType_MPEG4); // an mp4 whatever the name: it's written as .part first
     ComPtr<IMFSinkWriter> w;
     if (FAILED(MFCreateSinkWriterFromURL(path.c_str(), nullptr, attr.Get(), &w))) return why = L"The clips folder can't be written to", false;
     ComPtr<IMFMediaType> vt;
@@ -867,14 +940,21 @@ bool Write(const Snapshot& s, const std::wstring& path, std::wstring& why) {
         voice = sound && !s.mic.empty() && SUCCEEDED(w->AddStream(at.Get(), &ms)) && SUCCEEDED(w->SetInputMediaType(ms, pcm.Get(), nullptr)); // the voice alone as a second track, to turn down later in an editor
     }
     if (FAILED(w->BeginWriting())) return why = L"The clip couldn't be started", false;
+    bool started = false;
     for (const Packet& p : s.video) {
+        if (!started && !p.key) continue; // its start was written over while it waited: it opens on the next keyframe
         ComPtr<IMFSample> sample;
         ComPtr<IMFMediaBuffer> buf;
         BYTE* dst = nullptr;
-        if (FAILED(MFCreateMemoryBuffer((DWORD)p.bytes->size(), &buf)) || FAILED(buf->Lock(&dst, nullptr, nullptr))) return why = L"Out of memory while saving", false;
-        std::memcpy(dst, p.bytes->data(), p.bytes->size());
+        if (FAILED(MFCreateMemoryBuffer(p.len, &buf)) || FAILED(buf->Lock(&dst, nullptr, nullptr))) return why = L"Out of memory while saving", false;
+        bool read = s.ring->Get(p.pos, dst, p.len);
         buf->Unlock();
-        buf->SetCurrentLength((DWORD)p.bytes->size());
+        if (!read) {
+            if (started) break; // a hole can't be played across: the clip ends before it
+            continue;
+        }
+        started = true;
+        buf->SetCurrentLength(p.len);
         MFCreateSample(&sample);
         sample->AddBuffer(buf.Get());
         sample->SetSampleTime(p.at - start);
@@ -882,33 +962,40 @@ bool Write(const Snapshot& s, const std::wstring& path, std::wstring& why) {
         if (p.key) sample->SetUINT32(MFSampleExtension_CleanPoint, TRUE);
         if (FAILED(w->WriteSample(vs, sample.Get()))) return why = L"The disk is full or the clip couldn't be written", false;
     }
-    if (sound) { // the sound laid out on the pictures' timeline: what wasn't heard is silence
+    if (!started) return why = L"The recording was written over before it could be saved", false;
+    if (sound) { // the sound laid out on the pictures' timeline a tenth of a second at a time, read from the ring as it goes: what wasn't heard is silence
         const size_t frames = (size_t)((end - start) * kRate / kSec);
-        std::vector<int16_t> pcm(frames * kChannels, 0);
-        auto lay = [&](const std::vector<Chunk>& chunks) { // added in, so the game and the voice are both heard; clamped, never wrapped round
-            for (const Chunk& c : chunks) {
-                LONGLONG off = (c.at - start) * kRate / kSec;
-                for (size_t i = 0; i < c.pcm.size() / kChannels; ++i) {
-                    LONGLONG at = off + (LONGLONG)i;
-                    if (at < 0 || at >= (LONGLONG)frames) continue;
+        std::vector<int16_t> piece, chunk;
+        auto lay = [&](const std::vector<Sound>& list, size_t& first, size_t at, size_t n) { // added in, so the game and the voice are both heard; clamped, never wrapped round
+            LONGLONG from = start + (LONGLONG)at * kSec / kRate, to = start + (LONGLONG)(at + n) * kSec / kRate;
+            while (first < list.size() && list[first].End() <= from) ++first;
+            for (size_t i = first; i < list.size() && list[i].at < to; ++i) {
+                const Sound& c = list[i];
+                if (c.silent) continue;
+                LONGLONG off = (c.at - start) * kRate / kSec, a = (std::max)(off, (LONGLONG)at), b = (std::min)(off + (LONGLONG)c.frames, (LONGLONG)(at + n));
+                if (b <= a) continue;
+                chunk.resize((size_t)c.frames * kChannels);
+                if (!s.ring->Get(c.pos, chunk.data(), chunk.size() * sizeof(int16_t))) continue; // written over: that bit is silence
+                for (LONGLONG f = a; f < b; ++f)
                     for (UINT ch = 0; ch < kChannels; ++ch) {
-                        int16_t& d = pcm[(size_t)at * kChannels + ch];
-                        d = (int16_t)(std::clamp)((int)d + c.pcm[i * kChannels + ch], -32768, 32767);
+                        int16_t& d = piece[(size_t)(f - (LONGLONG)at) * kChannels + ch];
+                        d = (int16_t)(std::clamp)((int)d + chunk[(size_t)(f - off) * kChannels + ch], -32768, 32767);
                     }
-                }
             }
         };
-        lay(s.audio);
-        lay(s.mic); // the first track: the game and the voice together, what any player plays
-        auto track = [&](DWORD stream, const std::vector<int16_t>& samples) {
+        auto track = [&](DWORD stream, bool game) {
+            size_t fa = 0, fm = 0;
             for (size_t at = 0; at < frames; at += kAudioChunk) {
                 size_t n = (std::min)((size_t)kAudioChunk, frames - at);
+                piece.assign(n * kChannels, 0);
+                if (game) lay(s.audio, fa, at, n);
+                lay(s.mic, fm, at, n); // the first track: the game and the voice together, what any player plays; the second, the voice alone
                 ComPtr<IMFSample> sample;
                 ComPtr<IMFMediaBuffer> buf;
                 BYTE* dst = nullptr;
                 DWORD bytes = (DWORD)(n * kChannels * sizeof(int16_t));
                 if (FAILED(MFCreateMemoryBuffer(bytes, &buf)) || FAILED(buf->Lock(&dst, nullptr, nullptr))) break;
-                std::memcpy(dst, samples.data() + at * kChannels, bytes);
+                std::memcpy(dst, piece.data(), bytes);
                 buf->Unlock();
                 buf->SetCurrentLength(bytes);
                 MFCreateSample(&sample);
@@ -918,12 +1005,8 @@ bool Write(const Snapshot& s, const std::wstring& path, std::wstring& why) {
                 if (FAILED(w->WriteSample(stream, sample.Get()))) break;
             }
         };
-        track(as, pcm);
-        if (voice) {
-            std::fill(pcm.begin(), pcm.end(), (int16_t)0);
-            lay(s.mic);
-            track(ms, pcm);
-        }
+        track(as, true);
+        if (voice) track(ms, false);
     }
     if (FAILED(w->Finalize())) return why = L"The clip couldn't be finished", false;
     return true;
@@ -932,9 +1015,10 @@ bool Write(const Snapshot& s, const std::wstring& path, std::wstring& why) {
 void WriteLater(std::shared_ptr<Snapshot> snap, const std::wstring& path, HWND notify, UINT msg) { // off the ui thread; nothing of the recorder's is touched
     std::thread([snap, path, notify, msg] {
         CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-        std::wstring why;
-        bool ok = Write(*snap, path, why);
-        if (!ok) DeleteFileW(path.c_str()); // a half-written clip isn't left behind
+        std::wstring why, part = path + L".part"; // written under another name: a long clip takes minutes, and isn't listed (or opened) half done
+        bool ok = Write(*snap, part, why);
+        if (ok && !MoveFileExW(part.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) ok = false, why = L"The clip couldn't be finished";
+        if (!ok) DeleteFileW(part.c_str()); // a half-written clip isn't left behind
         CoUninitialize();
         auto* text = new std::wstring(ok ? path : why);
         if (!notify || !PostMessageW(notify, msg, ok ? 1 : 0, reinterpret_cast<LPARAM>(text))) delete text;
@@ -973,13 +1057,14 @@ std::shared_ptr<Snapshot> Impl::TakeSnap(int secs) {
                 if (video[i].key && video[i].at <= from) first = i; // the last keyframe at or before the start: the clip is never short
             snap->video.assign(video.begin() + (ptrdiff_t)first, video.end());
             LONGLONG start = snap->video.front().at;
-            for (const Chunk& c : audio)
-                if (c.at + (LONGLONG)(c.pcm.size() / kChannels) * kSec / kRate >= start) snap->audio.push_back(c);
-            for (const Chunk& c : mic)
-                if (c.at + (LONGLONG)(c.pcm.size() / kChannels) * kSec / kRate >= start) snap->mic.push_back(c);
+            for (const Sound& c : audio)
+                if (c.End() >= start) snap->audio.push_back(c);
+            for (const Sound& c : mic)
+                if (c.End() >= start) snap->mic.push_back(c);
         }
         snap->header = header;
     }
+    snap->ring = ring;
     snap->width = width, snap->height = height, snap->bitrate = bitrate, snap->fps = opt.fps, snap->sound = opt.audio > 0 || opt.mic;
     return snap;
 }

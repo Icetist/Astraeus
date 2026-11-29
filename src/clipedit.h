@@ -21,9 +21,14 @@ struct Voice { // a voiceover, recorded against the finished clip
     std::shared_ptr<const std::vector<float>> pcm; // 48 khz stereo, interleaved
 };
 
-struct Spot { // where a moving frame is at a moment of the clip
+struct Spot { // where a moving frame is at a moment of the clip, and how big and how turned the picture is then
     double at = 0;
     float x = 0.5f, y = 0.5f;
+    float zoom = 1, angle = 0;
+};
+
+struct Pose { // the frame at one moment: eased between spots when it moves, the edit's own values when it doesn't
+    float x = 0.5f, y = 0.5f, zoom = 1, angle = 0;
 };
 
 struct Edit {
@@ -59,8 +64,10 @@ void OutSize(int shape, int w, int h, int& ow, int& oh); // even sizes for the e
 constexpr float kMinZoom = 0.25f, kMaxZoom = 4;
 void Place(const Edit& e, double src, int w, int h, int ow, int oh, float m[6]); // where each pixel of the finished frame comes from in the picture: sx = m0 u + m1 v + m2, sy = m3 u + m4 v + m5
 bool Transformed(const Edit& e); // the picture is moved, scaled, turned or framed differently from how it was recorded
-void FrameAt(const Edit& e, double src, float& x, float& y); // the frame's middle then: eased between spots
-void SetSpot(Edit& e, double src, float x, float y); // a spot there, or the one already near it moved
+Pose PoseAt(const Edit& e, double src); // the frame's middle, size and turn then: eased between spots
+void FrameAt(const Edit& e, double src, float& x, float& y); // its middle alone
+void SetSpot(Edit& e, double src, const Pose& p); // a spot there, or the one already near it changed
+void SetPose(Edit& e, double src, const Pose& p); // moving: the spot at src; still: the edit's own frame, size and turn
 int SpotNear(const Edit& e, double src); // -1: none close
 bool Cropping(const Edit& e); // tall or square, filled: part of the picture is left out
 bool Boxed(const Edit& e); // tall or square, fitted: black bars

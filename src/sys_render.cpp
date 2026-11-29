@@ -35,6 +35,8 @@ constexpr size_t kAudioChunk = 1024; // frames per sound sample written
 constexpr double kSeekGap = 2.5; // further ahead than this, the reader seeks instead of decoding its way there
 constexpr int kBands = 8; // the picture scaled in this many strips at once
 constexpr BYTE kBlackY = 16, kBlackUV = 128; // video black, as nv12 has it
+constexpr int kFix = 16, kWeightBits = 8, kWeightOne = 1 << kWeightBits; // positions in 16.16 fixed point; blend weights 0..256
+constexpr float kPlainEps = 1e-4f; // closer to "not scaled, not turned" than this: a plain crop
 
 void StartMf() {
     static std::once_flag once;
@@ -46,30 +48,53 @@ struct Plane {
     int stride, w, h;
 };
 
+void Row(const Plane& s, float fx, float fy, float dx, float dy, int comps, BYTE black, BYTE* out, int ow) { // one output row, stepped through the picture in fixed point
+    constexpr int64_t kOne = 1ll << kFix, kRound = 1ll << (kFix - kWeightBits - 1);
+    int64_t X = std::llround(fx * kOne), Y = std::llround(fy * kOne), DX = std::llround(dx * kOne), DY = std::llround(dy * kOne);
+    const int64_t hiX = (int64_t)s.w * kOne, hiY = (int64_t)s.h * kOne, maxX = (int64_t)(s.w - 1) * kOne, maxY = (int64_t)(s.h - 1) * kOne;
+    for (int x = 0; x < ow; ++x, X += DX, Y += DY) {
+        BYTE* o = out + x * comps;
+        if (X < -kOne || Y < -kOne || X > hiX || Y > hiY) { // outside the picture: black
+            for (int c = 0; c < comps; ++c) o[c] = black;
+            continue;
+        }
+        int64_t cx = (std::clamp)(X, (int64_t)0, maxX), cy = (std::clamp)(Y, (int64_t)0, maxY);
+        int ix = (int)(cx >> kFix), iy = (int)(cy >> kFix), ix2 = (std::min)(ix + 1, s.w - 1), iy2 = (std::min)(iy + 1, s.h - 1);
+        int wx = (int)(((cx & (kOne - 1)) + kRound) >> (kFix - kWeightBits)), wy = (int)(((cy & (kOne - 1)) + kRound) >> (kFix - kWeightBits)); // 0..256
+        const BYTE *r0 = s.px + (size_t)iy * s.stride, *r1 = s.px + (size_t)iy2 * s.stride;
+        for (int c = 0; c < comps; ++c) {
+            int top = r0[ix * comps + c] * (kWeightOne - wx) + r0[ix2 * comps + c] * wx, bot = r1[ix * comps + c] * (kWeightOne - wx) + r1[ix2 * comps + c] * wx;
+            o[c] = (BYTE)((top * (kWeightOne - wy) + bot * wy + kWeightOne * kWeightOne / 2) >> (2 * kWeightBits));
+        }
+    }
+}
+
+void Copy(const Plane& s, int ix, int iy, int comps, BYTE black, BYTE* out, int ow) { // a row of the picture as it is, from (ix, iy): a crop needs nothing worked out
+    if (iy < 0 || iy >= s.h) return void(std::memset(out, black, (size_t)ow * comps));
+    const BYTE* row = s.px + (size_t)iy * s.stride;
+    int from = (std::clamp)(-ix, 0, ow), to = (std::clamp)(s.w - ix, from, ow); // the part of the row that lands on the picture
+    std::memset(out, black, (size_t)from * comps);
+    std::memcpy(out + (size_t)from * comps, row + (size_t)(ix + from) * comps, (size_t)(to - from) * comps);
+    std::memset(out + (size_t)to * comps, black, (size_t)(ow - to) * comps);
+}
+
 void Affine(const Plane& s, const float m[6], int sub, BYTE* dst, int dstride, int ow, int oh, int comps, BYTE black) { // each output pixel from where m says, bilinear; sub 2: the half-size colour plane
+    // the source of output pixel (x, y) is fx = m0 (x + .5) + m1 (y + .5) + m2 / sub - .5, and the same with m3 m4 m5 for fy:
+    // one step along a row moves it by (m0, m3), so a row is walked, never worked out pixel by pixel
+    auto at = [&](int y, float& fx, float& fy) {
+        fx = m[0] * 0.5f + m[1] * (y + 0.5f) + m[2] / sub - 0.5f;
+        fy = m[3] * 0.5f + m[4] * (y + 0.5f) + m[5] / sub - 0.5f;
+    };
+    bool plain = std::fabs(m[0] - 1) < kPlainEps && std::fabs(m[4] - 1) < kPlainEps && std::fabs(m[1]) < kPlainEps && std::fabs(m[3]) < kPlainEps; // a crop: rows copied
     std::vector<int> bands(kBands);
     std::iota(bands.begin(), bands.end(), 0);
     std::for_each(std::execution::par, bands.begin(), bands.end(), [&](int b) {
-        int y0 = oh * b / kBands, y1 = oh * (b + 1) / kBands;
-        for (int y = y0; y < y1; ++y) {
+        for (int y = oh * b / kBands, y1 = oh * (b + 1) / kBands; y < y1; ++y) {
             BYTE* out = dst + (size_t)y * dstride;
-            float v = sub * (y + 0.5f);
-            for (int x = 0; x < ow; ++x) {
-                float u = sub * (x + 0.5f);
-                float fx = (m[0] * u + m[1] * v + m[2]) / sub - 0.5f, fy = (m[3] * u + m[4] * v + m[5]) / sub - 0.5f;
-                if (fx < -1 || fy < -1 || fx > s.w || fy > s.h) { // outside the picture: black
-                    for (int c = 0; c < comps; ++c) out[x * comps + c] = black;
-                    continue;
-                }
-                fx = (std::clamp)(fx, 0.0f, (float)(s.w - 1)), fy = (std::clamp)(fy, 0.0f, (float)(s.h - 1));
-                int ix = (int)fx, iy = (int)fy, ix2 = (std::min)(ix + 1, s.w - 1), iy2 = (std::min)(iy + 1, s.h - 1);
-                float wx = fx - ix, wy = fy - iy;
-                const BYTE *r0 = s.px + (size_t)iy * s.stride, *r1 = s.px + (size_t)iy2 * s.stride;
-                for (int c = 0; c < comps; ++c) {
-                    float top = r0[ix * comps + c] * (1 - wx) + r0[ix2 * comps + c] * wx, bot = r1[ix * comps + c] * (1 - wx) + r1[ix2 * comps + c] * wx;
-                    out[x * comps + c] = (BYTE)(top * (1 - wy) + bot * wy + 0.5f);
-                }
-            }
+            float fx = 0, fy = 0;
+            at(y, fx, fy);
+            if (plain) Copy(s, (int)std::lround(fx), (int)std::lround(fy), comps, black, out, ow); // a fraction of a pixel off: not worth a blur
+            else Row(s, fx, fy, m[0], m[3], comps, black, out, ow);
         }
     });
 }
@@ -79,9 +104,16 @@ bool Picture(IMFSample* sample, int w, int h, int stride, const float m[6], int 
     if (FAILED(sample->ConvertToContiguousBuffer(&b))) return false;
     BYTE* data = nullptr;
     DWORD len = 0;
-    if (FAILED(b->Lock(&data, nullptr, &len))) return false;
+    ComPtr<IMF2DBuffer2> b2; // the frame's own row spacing: a decoder pads an odd width (914 becomes 928 or 960), and the type said before the first frame is out of date by then
+    BYTE* start = nullptr;
+    LONG pitch = 0;
+    bool two = SUCCEEDED(b.As(&b2)) && SUCCEEDED(b2->Lock2DSize(MF2DBuffer_LockFlags_Read, &data, &pitch, &start, &len));
+    if (two && pitch <= 0) b2->Unlock2D(), two = false; // upside down: never for nv12, but not read as if it weren't
+    if (two) stride = (int)pitch;
+    else if (FAILED(b->Lock(&data, nullptr, &len))) return false;
+    auto unlock = [&] { two ? b2->Unlock2D() : b->Unlock(); };
     if ((size_t)len < (size_t)stride * h * 3 / 2) {
-        b->Unlock();
+        unlock();
         return false;
     }
     int rows = (std::max)(h, (int)(len / (DWORD)stride * 2 / 3)); // a decoder may pad the height: the colour plane starts after the padding
@@ -95,7 +127,7 @@ bool Picture(IMFSample* sample, int w, int h, int stride, const float m[6], int 
         Affine({data, stride, w, h}, m, 1, out.data(), ow, ow, oh, 1, kBlackY);
         Affine({data + (size_t)stride * rows, stride, w / 2, h / 2}, m, 2, out.data() + (size_t)ow * oh, ow, ow / 2, oh / 2, 2, kBlackUV);
     }
-    b->Unlock();
+    unlock();
     return true;
 }
 
@@ -143,9 +175,10 @@ bool Render(const std::wstring& src, const clipedit::Edit& e, const audiofx::Pcm
     double fps = (double)fn / fd;
     LONGLONG frameDur = (LONGLONG)(kSec * (double)fd / fn);
     ComPtr<IMFAttributes> wa;
-    MFCreateAttributes(&wa, 2);
+    MFCreateAttributes(&wa, 3);
     wa->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE); // the graphics card encodes
     wa->SetUINT32(MF_SINK_WRITER_DISABLE_THROTTLING, TRUE);
+    wa->SetGUID(MF_TRANSCODE_CONTAINERTYPE, MFTranscodeContainerType_MPEG4); // an mp4 whatever it's called: written as .part, then renamed
     ComPtr<IMFSinkWriter> sw;
     if (FAILED(MFCreateSinkWriterFromURL(out.c_str(), nullptr, wa.Get(), &sw))) return why = L"The new clip couldn't be written", false;
     ComPtr<IMFMediaType> h264, in, aac, pcm;

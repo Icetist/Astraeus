@@ -148,47 +148,55 @@ void ClipStudio::PanelFrame(const Theme& t, const D2D1_RECT_F& r) {
         Tip(Rect(x, y, w, kSegH), cut.fit ? L"All of the picture, with black above and below" : L"The picture covers the frame; what's outside is left out");
         y += kSegH + 18;
     }
-    head(L"SIZE AND TURN");
+    head(cut.moving ? L"SIZE AND TURN AT THE PLAYHEAD" : L"SIZE AND TURN");
+    clipedit::Pose now = clipedit::PoseAt(cut, at); // moving: what it is at this moment, and what a change here sets
     {
-        float v = std::log(cut.zoom / clipedit::kMinZoom) / std::log(clipedit::kMaxZoom / clipedit::kMinZoom); // even steps up and down from 100%
+        float v = std::log(now.zoom / clipedit::kMinZoom) / std::log(clipedit::kMaxZoom / clipedit::kMinZoom); // even steps up and down from 100%
         bool released = false;
-        if (sheet::Knob(ui, t, Ui::Id("cs.zoom"), Rect(x, y, w, sheet::kSlideH), L"Size", Pct(cut.zoom), v, !busy, released, 0.02f))
-            cut.zoom = clipedit::kMinZoom * std::pow(clipedit::kMaxZoom / clipedit::kMinZoom, v), knobBusy = true;
+        if (sheet::Knob(ui, t, Ui::Id("cs.zoom"), Rect(x, y, w, sheet::kSlideH), L"Size", Pct(now.zoom), v, !busy, released, 0.02f)) {
+            now.zoom = clipedit::kMinZoom * std::pow(clipedit::kMaxZoom / clipedit::kMinZoom, v);
+            PoseNow(now);
+            knobBusy = true;
+        }
         if (released && knobBusy) knobBusy = false, Commit();
         y += sheet::kSlideH + 6;
     }
     {
-        float v = (cut.angle + 180) / 360;
+        float v = (now.angle + 180) / 360;
         bool released = false;
         wchar_t deg[16];
-        swprintf_s(deg, L"%d°", (int)std::lround(cut.angle));
-        if (sheet::Knob(ui, t, Ui::Id("cs.turn"), Rect(x, y, w, sheet::kSlideH), L"Turn", deg, v, !busy, released, 1.0f / 72)) cut.angle = v * 360 - 180, knobBusy = true;
+        swprintf_s(deg, L"%d°", (int)std::lround(now.angle));
+        if (sheet::Knob(ui, t, Ui::Id("cs.turn"), Rect(x, y, w, sheet::kSlideH), L"Turn", deg, v, !busy, released, 1.0f / 72)) {
+            now.angle = v * 360 - 180;
+            PoseNow(now);
+            knobBusy = true;
+        }
         if (released && knobBusy) knobBusy = false, Commit();
         y += sheet::kSlideH + 10;
     }
     float half = (w - kGap) / 2;
     PanelButton(t, "cs.p.turn90", x, y, half, L"Turn 90°", L"A quarter turn clockwise", false, !busy, hit);
-    if (hit) cut.angle = cut.angle + 90 > 180 ? cut.angle - 270 : cut.angle + 90, Commit();
-    y = PanelButton(t, "cs.p.place0", x + half + kGap, y, half, L"Reset", L"Back to its size, straight, in the middle", false,
-                    !busy && (cut.zoom != 1 || cut.angle != 0 || cut.frameX != 0.5f || cut.frameY != 0.5f), hit);
-    if (hit) cut.zoom = 1, cut.angle = 0, cut.frameX = cut.frameY = 0.5f, Commit();
+    if (hit) now.angle = now.angle + 90 > 180 ? now.angle - 270 : now.angle + 90, PoseNow(now), Commit();
+    y = PanelButton(t, "cs.p.place0", x + half + kGap, y, half, L"Reset", cut.moving ? L"This spot back to its size, straight, in the middle" : L"Back to its size, straight, in the middle",
+                    false, !busy && (now.zoom != 1 || now.angle != 0 || now.x != 0.5f || now.y != 0.5f), hit);
+    if (hit) PoseNow(clipedit::Pose{}), Commit();
     line(L"Drag the picture to move it. Scroll to resize it,");
     line(L"Shift+scroll to turn it, or use its handles.");
     y += 16;
     head(L"MOVING");
-    c.Text(L"Move it over time", Rect(x, y + 2, w - 56, 20), Weight::Medium, 13.5f, t.text);
-    c.Text(L"It glides between where you put it", Rect(x, y + 22, w - 56, kLine), Weight::Regular, kSmall, t.textDim);
+    c.Text(L"Change it over time", Rect(x, y + 2, w - 56, 20), Weight::Medium, 13.5f, t.text);
+    c.Text(L"Place, size and turn glide between spots", Rect(x, y + 22, w - 56, kLine), Weight::Regular, kSmall, t.textDim);
     if (w::Switch(ui, t, Ui::Id("cs.moving"), {x + w - 20, y + 18}, cut.moving, !busy)) {
         cut.moving = !cut.moving;
-        if (cut.moving && cut.spots.empty()) clipedit::SetSpot(cut, at, cut.frameX, cut.frameY); // where it is now becomes the first spot
+        if (cut.moving && cut.spots.empty()) clipedit::SetSpot(cut, at, clipedit::PoseAt(cut, at)); // how it is now becomes the first spot
         Commit();
     }
-    ui.Name(L"Move it over time");
+    ui.Name(L"Change it over time");
     y += kRowSwitch + 4;
     if (cut.moving) {
         int spot = clipedit::SpotNear(cut, at);
         std::wstring count = std::to_wstring(cut.spots.size()) + (cut.spots.size() == 1 ? L" spot" : L" spots");
-        c.Text(count + L"  ·  move the playhead, then the picture", Rect(x, y, w, kLine), Weight::Regular, kSmall, t.textDim);
+        c.Text(count + L"  ·  move the playhead, then move, size or turn it", Rect(x, y, w, kLine), Weight::Regular, kSmall, t.textDim);
         y += kLine + 10;
         PanelButton(t, "cs.p.spotdel", x, y, half, L"Remove this spot", L"Takes away the spot at the playhead", false, spot >= 0, hit);
         if (hit && spot >= 0) cut.spots.erase(cut.spots.begin() + spot), Commit();

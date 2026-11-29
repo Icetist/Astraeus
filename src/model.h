@@ -22,12 +22,14 @@
 #include "share.h"
 #include "notify.h"
 #include "calendar.h"
+#include "filejob.h"
 #include "shelf.h"
 #include "battery.h"
 #include "accent.h"
 #include "alarms.h"
 #include "gamelog.h"
 #include "sys_clip.h"
+#include "sys_rec.h"
 #include "sys_phrase.h"
 #include "sys_inuse.h"
 #include "sys_downloads.h"
@@ -66,6 +68,9 @@ enum : UINT { // posted to ui thread by services/worker
     WM_APP_PHRASE, // the clip phrase was heard
     WM_APP_INUSE, // an app started or stopped using the microphone or camera
     WM_APP_DOWNLOADS, // a download grew (wparam 0) or finished (1)
+    WM_APP_FILEJOB, // the shelf's copy, move, zip or convert moved on, or finished
+    WM_APP_CAPKEY, // a capture key: wparam 0 the screenshot's, 1 the recording's, sys::keys::kPicked with lparam the combo picked
+    WM_APP_STUDIOSAVED, // a clip studio save finished after the studio was left: wparam 1 saved, 0 not; lparam a new std::wstring* with what to say
 };
 
 class Hist { // fixed-size rolling graph history
@@ -390,6 +395,14 @@ public:
     uint64_t shelfPaste = 0; // a card the page wants pasted into the app in front, also after the frame
     int shelfPasteHow = 0; // a sys::Shelf::CopyHow
     std::vector<size_t> shelfPicks; // the files of a stack that drag or paste is about; empty: all of them
+    struct ShelfSend { // a card's files copied, moved, zipped or converted, started after the frame: the folder picker is modal
+        uint64_t id = 0;
+        int kind = sys::FileJob::kCopy, format = sys::FileJob::kPng;
+        UINT maxSide = 0;
+        std::wstring to; // the explorer window in front when the menu opened; empty: ask
+        std::vector<size_t> picks;
+    } shelfSend;
+    sys::FileJob fileJob; // one at a time
     enum ShelfField { kShelfNone, kShelfSearch, kShelfNote };
     int shelfField = kShelfNone; // the shelf's field holding the keyboard
     std::wstring shelfQuery, shelfEdit; // the search, and a note being typed
@@ -409,7 +422,7 @@ public:
     std::wstring ActivityText() const; // its time, short enough for the bubble
     float ActivityFrac() const; // its ring, 0..1
     int rememberPage = 1, defaultPage = 0, lastPage = 0; // the page the panel opens on, by identity
-    enum PageId { kPgHome, kPgMedia, kPgSystem, kPgNetwork, kPgTools, kPgShelf, kPgWidgets, kPgGames, kPageIds }; // what a page is, wherever it sits on the rail; new ones go last, the numbers are saved
+    enum PageId { kPgHome, kPgMedia, kPgSystem, kPgNetwork, kPgTools, kPgShelf, kPgWidgets, kPgGames, kPgCapture, kPageIds }; // what a page is, wherever it sits on the rail; new ones go last, the numbers are saved
     GameLog games; // what's being played and what was: the games page and its pills
     int gameDetect = 1; // games are noticed as they come to the front
     int gamePill = 1; // a pill with the game's picture when one starts
@@ -429,16 +442,19 @@ public:
     int cueOn = 1, cueOff = 1; // a sound when a game starts or closes where its pill can't be seen
     int cueAlways = 1; // and even where it can
     int gameSort = GameLog::kByName; // the games list: by name, last played, most played
-    // clips: only the game's window is recorded, into memory, while a game is played and this is on
+    // clips: only the game's window is recorded, into a temp file, while a game is played and this is on
     static constexpr int kClipHotId = 0x5300, kClipPauseId = 0x5301, kClipLongId = 0x5302; // the save, pause and long clip shortcuts' ids, held only while recording
     static constexpr int kLongSecs = 120; // what the long clip shortcut keeps
     static constexpr int kClipAfters[] = {0, 5, 10}; // seconds still recorded after the key: the moment, and what came of it
     static constexpr int kClipHeights[] = {0, 1440, 1080, 720}; // 0: the game's own size
-    static constexpr int kClipSecs[] = {15, 30, 60, 120};
+    static constexpr int kClipSecs[] = {15, 30, 45, 60, 90, 120, 180, 300, 600, 900, 1200, 1800}; // up to thirty minutes: it's kept on disk, not in memory
+    static constexpr int kClipFpss[] = {30, 60, 120};
+    static constexpr int kClipQualities = 4; // light, balanced, high, max
+    static std::wstring ClipSpan(int secs); // "45 s", "1.5 min", "20 min"
     int clipOn = 0, clipSecs = 30, clipQuality = 1, clipAudio = 1, clipCursor = 0, clipFps = 60, clipHeight = 0, clipMic = 0;
     int clipKeyPause = 0, clipKeyLong = 0; // none until one is picked
     int clipAfter = 0;
-    int ClipKeep() const { return (clipKeyLong & 0xFF) ? (std::max)(clipSecs, kLongSecs) : clipSecs; } // what memory holds: the long clip's two minutes only once its key is set
+    int ClipKeep() const { return (clipKeyLong & 0xFF) ? (std::max)(clipSecs, kLongSecs) : clipSecs; } // what's kept: the long clip's two minutes only once its key is set
     int clipKeyWhich = 0; // the page waits for a key: 1 save, 2 pause
     std::unordered_set<std::wstring> clipsOff; // game ids never recorded
     void ClipOff(const std::wstring& id, bool off);
@@ -447,8 +463,26 @@ public:
     int clipKey = 0x200 | VK_F9; // alt + f9: a stage-prefs combo
     bool clipKeyClash = false; // a clip key is held by another app
     std::unique_ptr<sys::clip::Recorder> clip;
+    // capture: screenshots and screen recording, from their own page
+    int capOn = 0; // the keys were handed over: asked once, on the page
+    int capKeyShot = VK_SNAPSHOT, capKeyRec = 0x800 | 0x400 | 'R'; // printscreen; win + shift + r
+    int capKeyWhich = 0; // the page waits for a key: 1 the screenshot's, 2 the recording's
+    bool capChoosing = false; // the first-run card's "my own keys": picked before the page opens
+    int capCopy = 1, capSave = 1, capEdit = 0, capCursor = 0, capFormat = 0, capQuality = 92;
+    int recCodec = 0, recRate = 1, recMbps = 16, recQuality = 70, recFps = 60, recHeight = 0, recKeySecs = 2, recFrag = 0, recSound = 1, recMic = 0, recCursor = 1, recClicks = 0;
+    enum CapAsk { kCapNone, kCapShot, kCapRecord, kCapStop };
+    int capAsk = kCapNone; // what the page asks the drawer to start after the frame
+    std::wstring capOpen; // a saved screenshot the page asks to open in the editor
+    int capDelay = 0; // seconds before a screenshot asked from the page
+    int capEpoch = 0; // a capture was saved: the page lists them again
+    HWND recWindow = nullptr; // the window being recorded, when it's one window
+    std::wstring recWindowName; // what's being recorded, in words: a window's title, the whole screen or an area
+    std::unique_ptr<sys::rec::Recorder> recorder; // recording now
+    std::wstring recPath, recWhy; // the file being written; why the last one couldn't start
+    static std::wstring ShotFolder(); // Pictures\Screenshots, as windows has it
     std::wstring clipWhy, lastClip; // why recording couldn't start; the newest clip saved
     ULONGLONG clipSavedAt = 0; // when the newest clip was kept: the long pill says so for a moment
+    int clipsSaving = 0; // clips being written now: the games page shows a card for them until they're done
     void ClipSync(); // once a second and after a change: recording follows the switch, the session and the game's window
     int clipVoice = 0; // a spoken phrase saves a clip too
     std::wstring clipPhrase; // what's said: "Astra clip that" until changed

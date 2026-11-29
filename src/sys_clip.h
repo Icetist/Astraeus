@@ -4,11 +4,11 @@
 #include <memory>
 #include <string>
 
-namespace sys::clip { // the game's window, and nothing else, recorded into memory: the last stretch is kept, and a clip is its end written out as an mp4
+namespace sys::clip { // the game's window, and nothing else, recorded into a temp file: the last stretch is kept, and a clip is its end written out as an mp4
 
 struct Options {
     int fps = 60;
-    int quality = 1; // 0 light, 1 balanced, 2 high
+    int quality = 1; // 0 light, 1 balanced, 2 high, 3 max
     int height = 0; // 0: the game's own size, else scaled down to this
     int audio = 1; // 0 none, 1 the game's own sound, 2 everything but astraeus
     bool cursor = false; // the mouse pointer drawn in
@@ -24,7 +24,7 @@ public:
     virtual bool Paused() const = 0;
     virtual bool Follow(HWND w) = 0; // the game moved to another window: that one is recorded from now
     virtual bool Alive() const = 0; // false once the window is gone or capture stopped
-    virtual size_t Bytes() const = 0; // memory the kept stretch holds
+    virtual size_t Bytes() const = 0; // disk the kept stretch takes
     virtual double Seconds() const = 0; // how much is kept so far
     virtual bool HardwareEncoder() const = 0; // false: the cpu encodes
     // the last secs written to path off the ui thread, plus the after seconds still to come (recording goes on meanwhile); then msg

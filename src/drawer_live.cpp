@@ -306,6 +306,7 @@ void Drawer::SyncDeskPills() {
         p->SetShared(shared);
         if (p->Create()) {
             p->onOpen = [this] { Open(); };
+            p->onDrag = [this] { DropEnter(); }; // a file dragged over it: down onto the shelf
             p->onEdit = [this] { DeskEdit(Model::kEditFromLong); };
             p->onLook = [this] { SyncThemeNow(); };
             p->Measure(m);
@@ -323,7 +324,7 @@ void Drawer::SyncDesk() {
     bool mainFull = every ? fullApp || FullOn(prim) : fullApp; // every screen: the main pill stays on the primary, so only that screen's game counts, not the panel's
     bool mainHide = every ? (cfg.hideFull && !model.pillFull && mainFull) || (BoardOn(prim) && !stage) : hidden;
     bool appsLong = model.deskApps && longHeld && !(deskView && !model.LongPill()); // held over an app: back on a desktop that wears the regular pill, it lets go
-    desk->Want(deskOn && (pillView || appsLong) && !mainHide && !stage && !studio && !opened && !peeking && !alarmBanner && !dragging && (!mainFull || model.pillFull), deskMon);
+    desk->Want(deskOn && (pillView || appsLong) && !mainHide && !stage && !studio && !shotPick && !shotEdit && !opened && !peeking && !alarmBanner && !dragging && (!mainFull || model.pillFull), deskMon);
     if (model.deskEveryScreen) {
         HWND front = GetForegroundWindow();
         bool editing = desk->Editing();
@@ -340,7 +341,7 @@ void Drawer::SyncDesk() {
             bool appsLongE = model.deskApps && longHeld && !(deskViewE && !model.LongPill());
             bool full = FullOn(em);
             bool hide = (cfg.hideFull && !model.pillFull && full) || (BoardOn(em) && !stage) || editing;
-            p->Want(deskOn && (pillViewE || appsLongE) && !hide && !stage && !studio && !opened && !peeking && !alarmBanner && !dragging && (!full || model.pillFull), em);
+            p->Want(deskOn && (pillViewE || appsLongE) && !hide && !stage && !studio && !shotPick && !shotEdit && !opened && !peeking && !alarmBanner && !dragging && (!full || model.pillFull), em);
         }
     } else if (!extraDesks.empty()) {
         extraDesks.clear();

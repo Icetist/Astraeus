@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <ctime>
 #include <iterator>
+#include <map>
 #include <mutex>
 #include <thread>
 
@@ -28,6 +29,13 @@ constexpr size_t kVerdictCap = 512; // programs remembered as game or not, clear
 constexpr size_t kHistoryMax = 1u << 20;
 constexpr int kDaySec = 86400, kWeekDays = 7;
 constexpr int kMissDays = 7; // a game with no cover anywhere is asked again after this: igdb keeps adding them
+constexpr int kFailWaitSec = 15 * 60, kFailWaitMost = 24 * 3600; // a failed lookup waits, twice as long each time: asked again at once, each answer's own message started the next and it never stopped
+constexpr int kPauseAfter = 3, kPauseSec = 30 * 60, kPauseMost = 6 * 3600; // failures in a row before nothing is asked at all: the relay is down for everyone, not one game
+struct Fail {
+    int at = 0, wait = 0; // the second since start it failed, and how long it waits from there
+};
+std::map<std::wstring, Fail> failedAt; // by game id
+int failRun = 0, pauseUntil = 0, pauseWait = 0; // failures in a row; nothing asked before this second
 constexpr wchar_t kMarkedVal[] = L"GamesMarked", kIgnoredVal[] = L"GamesIgnored";
 constexpr const wchar_t* kJava[] = {L"\\javaw.exe", L"\\java.exe"};
 
@@ -190,7 +198,17 @@ void GameLog::TakeArt() {
     if (got.empty()) return;
     for (const auto& a : got) {
         asking.erase(a.id);
-        if (a.result == sys::games::kArtOffline) continue; // asked again on the next scan
+        if (a.result == sys::games::kArtOffline) { // asked again, but not before the wait
+            Fail& f = failedAt[a.id];
+            f.at = sinceStart, f.wait = f.wait ? (std::min)(f.wait * 2, kFailWaitMost) : kFailWaitSec;
+            if (++failRun >= kPauseAfter) { // everything is failing: all of it waits
+                pauseWait = pauseWait ? (std::min)(pauseWait * 2, kPauseMost) : kPauseSec;
+                pauseUntil = sinceStart + pauseWait, failRun = 0;
+            }
+            continue;
+        }
+        failedAt.erase(a.id);
+        failRun = 0, pauseWait = 0; // an answer came: the relay is back
         Art& e = art[a.id];
         bool found = a.result == sys::games::kArtFound;
         e.appid = found ? a.key : L"", e.tried = true; // a picture that didn't download is no cover
@@ -217,6 +235,7 @@ void GameLog::Rename(const std::wstring& id, const std::wstring& name) {
     SaveArt();
     totalsDirty = true;
     asking.erase(id); // a lookup for the old name may still come back: the new one is asked after it
+    failedAt.erase(id); // asked for by hand: no wait
     Compose();
 }
 
@@ -227,6 +246,7 @@ void GameLog::Refetch(const Game& g) {
     e.appid.clear(), e.tried = false, e.prefer = true, e.asked = 0;
     SaveArt();
     asking.erase(g.id);
+    failedAt.erase(g.id), pauseUntil = 0; // asked for by hand: no wait
     ++artEpoch;
     Compose(); // asks for it: untried and preferred
 }
@@ -296,7 +316,9 @@ void GameLog::Compose() {
         auto it = art.find(g.id);
         bool tried = it != art.end() && it->second.tried;
         bool wanted = g.cover.empty() || (it != art.end() && (!it->second.name.empty() || it->second.prefer));
-        if (!tried && wanted && sinceStart >= kFirstScanSec) Fetch(g.id, g.name); // a missing cover, a new name's, or one asked for again
+        auto failed = failedAt.find(g.id);
+        bool waiting = sinceStart < pauseUntil || (failed != failedAt.end() && sinceStart - failed->second.at < failed->second.wait);
+        if (!tried && wanted && !waiting && sinceStart >= kFirstScanSec) Fetch(g.id, g.name); // a missing cover, a new name's, or one asked for again
     }
     std::sort(lib.begin(), lib.end(), [](const Game& a, const Game& b) { return sys::games::Lower(a.name) < sys::games::Lower(b.name); });
     libAt.clear();
@@ -490,6 +512,47 @@ void GameLog::Mark(const std::wstring& exe, const std::wstring& name) {
     SaveLists();
     if (!name.empty()) Rename(L"exe:" + low, name); // its window's name, not its file's; composes too
     else Compose();
+}
+
+std::wstring GameLog::PickPicture(HWND owner) {
+    IFileOpenDialog* dlg = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg)))) return {};
+    COMDLG_FILTERSPEC types[] = {{L"Pictures", L"*.jpg;*.jpeg;*.png;*.webp;*.bmp;*.gif"}};
+    dlg->SetFileTypes(1, types);
+    dlg->SetTitle(L"Pick a cover for this game");
+    DWORD opts = 0;
+    dlg->GetOptions(&opts);
+    dlg->SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST);
+    std::wstring out;
+    IShellItem* item = nullptr;
+    PWSTR path = nullptr;
+    if (SUCCEEDED(dlg->Show(owner)) && SUCCEEDED(dlg->GetResult(&item)) && SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path))) out = path;
+    CoTaskMemFree(path);
+    if (item) item->Release();
+    dlg->Release();
+    return out;
+}
+
+bool GameLog::OwnCover(const std::wstring& id, const std::wstring& picture) {
+    constexpr size_t kOwnMax = 20u << 20; // a cover, not a wallpaper's worth
+    std::string bytes;
+    if (!shelfio::ReadAll(picture, bytes, kOwnMax)) return false;
+    auto starts = [&](const char* sig, size_t at = 0) { size_t n = strlen(sig); return bytes.size() >= at + n && bytes.compare(at, n, sig) == 0; };
+    bool image = starts("\xFF\xD8\xFF") || starts("\x89PNG") || (starts("RIFF") && starts("WEBP", 8)) || starts("BM") || starts("GIF8"); // what it is, not what it's called
+    if (!image) return false;
+    std::wstring key = L"own_" + std::to_wstring(std::hash<std::wstring>{}(id) ^ (size_t)time(nullptr)); // new each time: a picture drawn from the old file isn't reused
+    std::wstring file = sys::games::CoverFile(key);
+    if (file.empty()) return false;
+    CreateDirectoryW(file.substr(0, file.find_last_of(L'\\')).c_str(), nullptr);
+    if (!shelfio::WriteAtomic(file, bytes)) return false;
+    Art& e = art[id];
+    if (e.appid.rfind(L"own_", 0) == 0) DeleteFileW(sys::games::CoverFile(e.appid).c_str()); // the last one picked by hand
+    e.appid = key, e.tried = true, e.prefer = true, e.asked = 0; // never looked up over it
+    asking.erase(id), failedAt.erase(id);
+    SaveArt();
+    ++artEpoch;
+    Compose();
+    return true;
 }
 
 std::wstring GameLog::PickProgram(HWND owner) {

@@ -185,9 +185,29 @@ void Drawer::ShelfOut() {
     if (!id || !opened) return;
     if (GetCapture() == hwnd) ReleaseCapture(); // ole's drag loop takes the mouse from here
     dragSelf = true;
-    model.shelf.DragOut(id, model.shelfPicks, hwnd); // returns once it's dropped or called off
+    sys::DropChoice choice;
+    std::vector<size_t> picks = model.shelfPicks;
+    const sys::ShelfItem* it = model.shelf.Find(id);
+    bool offer = it && it->HasFiles() && !model.fileJob.Busy(); // one job at a time: while one runs, windows' drop only
+    if (offer) {
+        choice.canMove = std::any_of(it->files.begin(), it->files.end(), [](const sys::ShelfFile& f) { return !f.owned; });
+        int media = sys::FileJob::kNoMedia;
+        for (const auto& f : it->files) {
+            int m = f.dir ? sys::FileJob::kNoMedia : f.owned ? sys::FileJob::kPicture : sys::FileJob::MediaOf(f.path);
+            media = &f == &it->files[0] || m == media ? m : sys::FileJob::kNoMedia;
+        }
+        for (int f = 0; f < sys::FileJob::kFormats && media != sys::FileJob::kNoMedia; ++f)
+            if (sys::FileJob::Fits(media, f) && sys::FileJob::CanMake(f) &&
+                !std::all_of(it->files.begin(), it->files.end(), [&](const sys::ShelfFile& sf) { return !sf.owned && sys::FileJob::FormatOf(sf.path) == f; })) // already that: nothing to make
+                choice.formats.push_back(f);
+        Theme t = Shell();
+        auto rgb = [](const Color& c) { return (uint32_t)(c.r * 255 + 0.5f) << 16 | (uint32_t)(c.g * 255 + 0.5f) << 8 | (uint32_t)(c.b * 255 + 0.5f); };
+        choice.back = rgb(t.cardHi.Mix(t.bg, 0.3f)), choice.text = rgb(t.text), choice.accent = rgb(t.accent);
+    }
+    model.shelf.DragOut(id, picks, hwnd, offer ? &choice : nullptr); // returns once it's dropped or called off
     model.shelfPicks.clear();
     dragSelf = false;
+    if (choice.landed) ShelfLand(id, picks, choice);
     if (!MouseIn()) SetTimer(hwnd, kCloseTimer, (UINT)cfg.closeMs, nullptr);
     Redraw();
 }
@@ -206,6 +226,90 @@ void Drawer::ShelfPaste() {
     if (!front || !IsWindow(front) || front == hwnd) return; // nowhere sensible: it's on the clipboard
     pasteTo = front;
     SetTimer(hwnd, kPasteTimer, kPasteDelayMs, nullptr);
+}
+
+void Drawer::ShelfSend() {
+    Model::ShelfSend s = std::move(model.shelfSend);
+    model.shelfSend = {};
+    if (!s.id || model.fileJob.Busy()) return;
+    sys::FileJob::Spec spec;
+    spec.kind = (sys::FileJob::Kind)s.kind;
+    spec.format = s.format;
+    spec.maxSide = s.maxSide;
+    spec.from = model.shelf.Paths(s.id, s.picks);
+    if (spec.from.empty()) {
+        ShelfToast(L"Its files aren't there any more");
+        Redraw();
+        return;
+    }
+    DWORD a = s.to.empty() ? INVALID_FILE_ATTRIBUTES : GetFileAttributesW(s.to.c_str());
+    spec.to = a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY) ? s.to : L""; // a convert from the menu has none: beside the originals
+    if (spec.kind != sys::FileJob::kConvert) {
+        if (spec.to.empty()) { // no explorer window in front, or it closed since: windows' folder picker asks
+            if (GetCapture() == hwnd) ReleaseCapture();
+            KillTimer(hwnd, kCloseTimer);
+            spec.to = sys::FileJob::PickFolder(hwnd);
+            if (spec.to.empty()) return; // called off
+        }
+    }
+    if (!model.fileJob.Start(std::move(spec), hwnd, WM_APP_FILEJOB)) ShelfToast(L"That couldn't start");
+    Redraw();
+}
+
+void Drawer::ShelfLand(uint64_t id, const std::vector<size_t>& picks, const sys::DropChoice& c) {
+    std::wstring to = sys::FileJob::FolderAt(c.at, hwnd);
+    if (to.empty()) {
+        Peek(L"Nowhere to put it", L"Let go over a folder or the desktop", glyph::Close, kShelfPage);
+        return;
+    }
+    static const int kKinds[sys::DropChoice::kModes] = {sys::FileJob::kCopy, sys::FileJob::kCopy, sys::FileJob::kMove, sys::FileJob::kZip, sys::FileJob::kConvert};
+    model.shelfSend = {id, kKinds[c.mode], c.formats.empty() ? 0 : c.formats[(size_t)c.format], 0, to, picks}; // a convert lands where it was let go too
+    ShelfSend();
+}
+
+void Drawer::FileJobNews() {
+    sys::FileJob::State s = model.fileJob.Now();
+    if (!s.done) {
+        if (opened && page == kShelfPage) Redraw(); // the bar
+        return;
+    }
+    for (const auto& [from, to] : s.moved) model.shelf.Relocate(from, to);
+    if (!s.made.empty()) model.shelf.AddFiles(s.made); // zips and converted pictures land as new cards
+    uint32_t good = s.files > s.failed ? s.files - s.failed : 0;
+    std::wstring where = s.to.empty() ? L"" : s.to.substr(s.to.find_last_of(L'\\') + 1);
+    if (where.empty()) where = s.to;
+    auto many = [](uint32_t n, const wchar_t* one, const wchar_t* more) { return n == 1 ? std::wstring(L"1 ") + one : std::to_wstring(n) + L" " + more; };
+    std::wstring title, detail;
+    int icon = glyph::Check;
+    if (s.cancelled) {
+        title = L"Stopped";
+        detail = good ? many(good, L"file was done before it stopped", L"files were done before it stopped") : L"Nothing was changed";
+        icon = glyph::Close;
+    } else if (good == 0 && s.failed) {
+        static const wchar_t* const kFailed[] = {L"Couldn't copy that", L"Couldn't move that", L"Couldn't zip that", L"Couldn't convert that"};
+        title = kFailed[(std::clamp)((int)s.kind, 0, 3)];
+        detail = s.error;
+        icon = glyph::Close;
+    } else {
+        switch (s.kind) {
+        case sys::FileJob::kCopy: title = L"Copied " + many(good, L"file", L"files"), detail = L"Into " + where; break;
+        case sys::FileJob::kMove: title = L"Moved " + many(good, L"file", L"files"), detail = L"Into " + where + L", the shelf follows them"; break;
+        case sys::FileJob::kZip:
+            title = L"Zipped " + many(good, L"file", L"files");
+            detail = s.made.empty() ? where : s.made[0].substr(s.made[0].find_last_of(L'\\') + 1) + L", on the shelf now";
+            break;
+        default:
+            title = L"Made " + many((uint32_t)s.made.size(), L"new file", L"new files");
+            detail = s.to.empty() ? L"Beside the originals, and on the shelf" : L"Into " + where + L", and on the shelf";
+            break;
+        }
+        if (s.failed) detail = many(s.failed, L"didn't: ", L"didn't, the first: ") + s.error; // some went, some didn't: the reason matters more
+        icon = s.kind == sys::FileJob::kConvert ? glyph::Image : glyph::Folder;
+    }
+    model.fileJob.Seen();
+    if (opened && page == kShelfPage) ShelfToast((title + (s.failed || s.cancelled ? L"  ·  " + detail : L"")).c_str());
+    else Peek(title, detail, icon, kShelfPage);
+    Redraw();
 }
 
 void Drawer::ShelfKey(WPARAM wp) {

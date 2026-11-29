@@ -260,8 +260,9 @@ bool Trim(const std::wstring& path, double from, double to, const std::wstring& 
     ComPtr<IMFSourceReader> r;
     if (FAILED(MFCreateSourceReaderFromURL(path.c_str(), nullptr, &r))) return why = L"The clip couldn't be opened", false;
     ComPtr<IMFAttributes> attr;
-    MFCreateAttributes(&attr, 1);
+    MFCreateAttributes(&attr, 2);
     attr->SetUINT32(MF_SINK_WRITER_DISABLE_THROTTLING, TRUE);
+    attr->SetGUID(MF_TRANSCODE_CONTAINERTYPE, MFTranscodeContainerType_MPEG4); // an mp4 whatever it's called: written as .part, then renamed
     ComPtr<IMFSinkWriter> w;
     if (FAILED(MFCreateSinkWriterFromURL(out.c_str(), nullptr, attr.Get(), &w))) return why = L"The new clip couldn't be written", false;
     DWORD map[8];

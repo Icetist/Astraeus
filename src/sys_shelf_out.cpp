@@ -136,7 +136,16 @@ bool Shelf::Copy(uint64_t id, CopyHow how, const std::vector<size_t>& picks) {
     return ok;
 }
 
-bool Shelf::DragOut(uint64_t id, const std::vector<size_t>& picks, HWND owner) {
+std::vector<std::wstring> Shelf::Paths(uint64_t id, const std::vector<size_t>& picks) {
+    std::vector<std::wstring> out;
+    const ShelfItem* it = Find(id);
+    if (!it) return out;
+    for (size_t i : Which(*it, picks))
+        if (std::wstring p = Materialize(it->files[i]); !p.empty() && GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES) out.push_back(p); // gone since it was dropped: left out
+    return out;
+}
+
+bool Shelf::DragOut(uint64_t id, const std::vector<size_t>& picks, HWND owner, DropChoice* choice) {
     const ShelfItem* it = Find(id);
     if (!it) return false;
     ComPtr<IDataObject> obj;
@@ -150,7 +159,9 @@ bool Shelf::DragOut(uint64_t id, const std::vector<size_t>& picks, HWND owner) {
     }
     if (!obj) return false;
     DWORD effect = DROPEFFECT_NONE;
-    HRESULT hr = SHDoDragDrop(owner, obj.Get(), nullptr, DROPEFFECT_COPY | DROPEFFECT_LINK, &effect); // never a move: the file stays where it is
+    ComPtr<IDropSource> source = choice && it->HasFiles() ? shelfio::Chooser(*choice) : nullptr; // text and links: windows' drop only
+    HRESULT hr = SHDoDragDrop(owner, obj.Get(), source.Get(), DROPEFFECT_COPY | DROPEFFECT_LINK, &effect); // never a move: the file stays where it is
+    if (choice && choice->landed) return true; // the caller runs the shelf's own job where it landed
     return hr == DRAGDROP_S_DROP && effect != DROPEFFECT_NONE;
 }
 

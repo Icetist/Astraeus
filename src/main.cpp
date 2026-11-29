@@ -608,8 +608,9 @@ void Run() {
     for (;;) {
         Drawer& d = *app->drawer;
         if (d.NeedsFrame() && !d.FrameWait()) d.Frame(); // no waitable yet, draw once to create it
-        HANDLE waits[5];
+        HANDLE waits[6];
         if (d.StudioNeeds() && !d.StudioWait()) d.StudioFrame();
+        if (d.CapNeeds() && !d.CapWait()) d.CapFrame();
         if (d.DeskNeeds() && !d.DeskWait()) d.DeskFrame(); // no waitable yet, draw once to create it
         DWORD n = 0;
         HANDLE frame = d.NeedsFrame() ? d.FrameWait() : nullptr; // only wait on vsync while animating
@@ -620,6 +621,8 @@ void Run() {
         if (pill) waits[n++] = pill;
         HANDLE studio = d.StudioNeeds() ? d.StudioWait() : nullptr; // the clip studio, only while it has something to draw
         if (studio) waits[n++] = studio;
+        HANDLE cap = d.CapNeeds() ? d.CapWait() : nullptr; // the capture overlay or the screenshot editor, while something moves
+        if (cap) waits[n++] = cap;
         if (app->iniWatch != INVALID_HANDLE_VALUE) waits[n++] = app->iniWatch; // a write to astraeus.ini wakes us, nothing polls it
         constexpr DWORD kPillPatienceMs = 250; // the pill's editor covers the screen: a signal that never comes must not leave it frozen there
         DWORD r = MsgWaitForMultipleObjectsEx(n, n ? waits : nullptr, pill ? kPillPatienceMs : INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE); // sleep until vsync or input, 0 cpu idle
@@ -631,6 +634,7 @@ void Run() {
         if (dash && r < WAIT_OBJECT_0 + n && waits[r - WAIT_OBJECT_0] == dash) d.BoardFrame();
         if (pill && (r == WAIT_TIMEOUT || (r < WAIT_OBJECT_0 + n && waits[r - WAIT_OBJECT_0] == pill))) d.DeskFrame();
         if (studio && r < WAIT_OBJECT_0 + n && waits[r - WAIT_OBJECT_0] == studio) d.StudioFrame();
+        if (cap && r < WAIT_OBJECT_0 + n && waits[r - WAIT_OBJECT_0] == cap) d.CapFrame();
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) { // drain all queued input
             if (msg.message == WM_QUIT) return;
             TranslateMessage(&msg);

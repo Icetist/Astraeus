@@ -16,8 +16,10 @@ constexpr int kLinkGlyph = 0xE80B, kColorGlyph = 0xE91C, kSearchGlyph = 0xE8B6, 
 
 enum Action { // what a right-click menu, the preview's buttons and the clear menu do
     kPaste, kPastePlain, kCopy, kNote, kPin, kPreview, kDelete, kOpen, kCopyClean, kHex, kRgb, kHsl, kShowFolder, kCopyPath, kSaveImages, kUngroup,
-    kClearHour, kClearDay, kClearAll, kSplitPicked, kDropPicked
+    kClearHour, kClearDay, kClearAll, kSplitPicked, kDropPicked, kSendCopy, kSendMove, kSendZip, kConvertMenu, kConvertTo
 };
+constexpr int kSmaller = 100; // kConvertTo's arg past a format: that format, made smaller
+constexpr UINT kSmallerSide = 1920, kSmallerVideo = 1280; // a picture's longer side; 720p's
 
 struct View { // what the page remembers between frames
     int filter = 0; // 0 all, else a ShelfKind + 1
@@ -27,6 +29,8 @@ struct View { // what the page remembers between frames
     float pvScroll = 0;
     uint64_t menu = 0; // the card a right-click menu is open for
     bool clearMenu = false;
+    bool convMenu = false; // the right-click menu shows the formats instead
+    std::wstring front; // the folder in the explorer window in front when the menu opened: where copy, move and zip go
     D2D1_POINT_2F menuAt{};
     double menuSince = -10; // the frame it opened on: that frame's own click doesn't close it
     uint64_t carry = 0; // a card carried inside the panel, onto another to stack them
@@ -70,7 +74,7 @@ void Toast(View& v, double now, const std::wstring& s);
 void Preview(PageCtx& p, const D2D1_RECT_F& area, bool live); // the card open full size, over the grid
 void Menu(PageCtx& p, const D2D1_RECT_F& area); // the right-click menu, or the clear menu
 void NoteBar(PageCtx& p, const D2D1_RECT_F& area); // a note being typed
-void Do(PageCtx& p, uint64_t id, Action a, const std::vector<size_t>& picks = {}); // one action on one card
+void Do(PageCtx& p, uint64_t id, Action a, const std::vector<size_t>& picks = {}, int arg = 0); // one action on one card; arg: kConvertTo's format
 bool Matches(const sys::ShelfItem& it, int filter, const std::wstring& query);
 
 }

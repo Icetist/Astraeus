@@ -29,7 +29,9 @@ bool Edit::operator==(const Edit& o) const {
         fit != o.fit || moving != o.moving || spots.size() != o.spots.size() || cleanAmt != o.cleanAmt || zoom != o.zoom || angle != o.angle)
         return false;
     for (size_t i = 0; i < spots.size(); ++i)
-        if (!Near(spots[i].at, o.spots[i].at) || spots[i].x != o.spots[i].x || spots[i].y != o.spots[i].y) return false;
+        if (!Near(spots[i].at, o.spots[i].at) || spots[i].x != o.spots[i].x || spots[i].y != o.spots[i].y || spots[i].zoom != o.spots[i].zoom ||
+            spots[i].angle != o.spots[i].angle)
+            return false;
     for (size_t i = 0; i < pieces.size(); ++i) {
         const Piece &a = pieces[i], &b = o.pieces[i];
         if (!Near(a.from, b.from) || !Near(a.to, b.to) || a.speed != b.speed || a.cut != b.cut) return false;
@@ -122,27 +124,32 @@ void OutSize(int shape, int w, int h, int& ow, int& oh) {
     ow &= ~1, oh &= ~1; // the encoder takes even sizes
 }
 
-void FrameAt(const Edit& e, double src, float& x, float& y) {
-    x = e.frameX, y = e.frameY;
-    if (!e.moving || e.spots.empty()) return;
+Pose PoseAt(const Edit& e, double src) {
+    Pose p{e.frameX, e.frameY, e.zoom, e.angle};
+    if (!e.moving || e.spots.empty()) return p;
     const std::vector<Spot>& s = e.spots;
-    if (src <= s.front().at) {
-        x = s.front().x, y = s.front().y;
-        return;
-    }
-    if (src >= s.back().at) {
-        x = s.back().x, y = s.back().y;
-        return;
-    }
+    auto of = [](const Spot& a) { return Pose{a.x, a.y, a.zoom, a.angle}; };
+    if (src <= s.front().at) return of(s.front());
+    if (src >= s.back().at) return of(s.back());
     for (size_t i = 0; i + 1 < s.size(); ++i) {
         if (src > s[i + 1].at) continue;
-        double span = s[i + 1].at - s[i].at;
-        float k = span > kSame ? (float)((src - s[i].at) / span) : 1.0f;
+        const Spot &a = s[i], &b = s[i + 1];
+        double span = b.at - a.at;
+        float k = span > kSame ? (float)((src - a.at) / span) : 1.0f;
         constexpr double kDense = 0.5; // spots this close are a path, a tracker's: followed evenly, not eased to a stop at each
         if (span > kDense) k = k * k * (3 - 2 * k); // eased: it sets off and arrives gently, as a camera operator would
-        x = s[i].x + (s[i + 1].x - s[i].x) * k, y = s[i].y + (s[i + 1].y - s[i].y) * k;
-        return;
+        float turn = std::remainder(b.angle - a.angle, 360.0f); // the short way round: 170 to -170 is 20 degrees, not 340
+        p.x = a.x + (b.x - a.x) * k, p.y = a.y + (b.y - a.y) * k;
+        p.zoom = a.zoom * std::pow(b.zoom / a.zoom, k); // in even steps of size, as a zoom lens moves: never a lurch at the small end
+        p.angle = std::remainder(a.angle + turn * k, 360.0f);
+        return p;
     }
+    return p;
+}
+
+void FrameAt(const Edit& e, double src, float& x, float& y) {
+    Pose p = PoseAt(e, src);
+    x = p.x, y = p.y;
 }
 
 int SpotNear(const Edit& e, double src) {
@@ -152,14 +159,21 @@ int SpotNear(const Edit& e, double src) {
     return -1;
 }
 
-void SetSpot(Edit& e, double src, float x, float y) {
+void SetSpot(Edit& e, double src, const Pose& p) {
+    float zoom = (std::clamp)(p.zoom, kMinZoom, kMaxZoom);
     int i = SpotNear(e, src);
     if (i >= 0) {
-        e.spots[(size_t)i].x = x, e.spots[(size_t)i].y = y;
+        Spot& s = e.spots[(size_t)i];
+        s.x = p.x, s.y = p.y, s.zoom = zoom, s.angle = p.angle;
         return;
     }
     auto at = std::lower_bound(e.spots.begin(), e.spots.end(), src, [](const Spot& s, double t) { return s.at < t; });
-    e.spots.insert(at, Spot{src, x, y});
+    e.spots.insert(at, Spot{src, p.x, p.y, zoom, p.angle});
+}
+
+void SetPose(Edit& e, double src, const Pose& p) {
+    if (e.moving) return SetSpot(e, src, p);
+    e.frameX = p.x, e.frameY = p.y, e.zoom = (std::clamp)(p.zoom, kMinZoom, kMaxZoom), e.angle = p.angle;
 }
 
 bool Cropping(const Edit& e) { return e.shape != kWide && !e.fit; }
@@ -168,22 +182,24 @@ bool Boxed(const Edit& e) { return e.shape != kWide && e.fit; }
 void Place(const Edit& e, double src, int w, int h, int ow, int oh, float m[6]) {
     constexpr float kDeg = 3.14159265f / 180;
     float base = e.fit ? (std::min)((float)ow / w, (float)oh / h) : (std::max)((float)ow / w, (float)oh / h); // filled: no edge shows; fitted: all of it shows
-    float s = base * (std::clamp)(e.zoom, kMinZoom, kMaxZoom);
-    float fx = 0.5f, fy = 0.5f; // the point of the picture at the frame's middle
-    FrameAt(e, src, fx, fy);
-    float px = fx * w, py = fy * h;
-    if (!e.fit && e.angle == 0 && e.zoom >= 1) { // filled and square on: the picture's edge never comes into the frame
+    Pose p = PoseAt(e, src); // the point of the picture at the frame's middle, and its size and turn, at this moment
+    float s = base * (std::clamp)(p.zoom, kMinZoom, kMaxZoom);
+    float px = p.x * w, py = p.y * h;
+    if (!e.fit && p.angle == 0 && p.zoom >= 1) { // filled and square on: the picture's edge never comes into the frame
         float hx = ow / 2.0f / s, hy = oh / 2.0f / s;
         px = hx * 2 <= w ? (std::clamp)(px, hx, w - hx) : w / 2.0f;
         py = hy * 2 <= h ? (std::clamp)(py, hy, h - hy) : h / 2.0f;
     }
-    float c = std::cos(e.angle * kDeg) / s, sn = std::sin(e.angle * kDeg) / s;
+    float c = std::cos(p.angle * kDeg) / s, sn = std::sin(p.angle * kDeg) / s;
     m[0] = c, m[1] = sn, m[3] = -sn, m[4] = c; // the frame turned back by the angle, and shrunk back by the scale
     m[2] = px - (c * ow / 2 + sn * oh / 2);
     m[5] = py - (-sn * ow / 2 + c * oh / 2);
 }
 
-bool Transformed(const Edit& e) { return e.shape != kWide || e.zoom != 1 || e.angle != 0; }
+bool Transformed(const Edit& e) {
+    if (e.shape != kWide || e.zoom != 1 || e.angle != 0) return true;
+    return e.moving && std::any_of(e.spots.begin(), e.spots.end(), [](const Spot& s) { return s.zoom != 1 || s.angle != 0; }); // a wide clip that zooms or turns somewhere is made again too
+}
 
 bool SoundWork(const Edit& e) { return e.clean || e.even || e.game != 1 || !e.song.empty() || !e.voices.empty(); }
 

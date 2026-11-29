@@ -153,7 +153,8 @@ bool Slot(PageCtx& p, const D2D1_RECT_F& r, const D2D1_RECT_F& view, const sys::
     if (h.clicked && !v.carried) Do(p, it.id, kCopy);
     if (live && !v.carry && ui.RClick(seen)) {
         v.menu = it.id;
-        v.clearMenu = false;
+        v.clearMenu = v.convMenu = false;
+        v.front = it.HasFiles() ? sys::FileJob::FrontFolder(nullptr) : L""; // asked once, as it opens: the window behind may change after
         v.menuAt = ms;
         v.menuSince = ui.Now();
     }
@@ -278,7 +279,59 @@ void Hot(PageCtx& p, const D2D1_RECT_F& grid) { // something is being carried ov
            (over > 0.5f ? Color{1, 1, 1, 1} : t.text).Alpha(hot));
 }
 
-void ToastPill(PageCtx& p) {
+constexpr float kJobW = 300, kJobH = 40, kJobStop = 26;
+
+struct JobHits { // the progress pill's presses, taken before the cards under it can
+    bool on = false;
+    D2D1_RECT_F r{}, stop{};
+    Ui::Hit x;
+};
+
+JobHits JobPress(PageCtx& p, bool take) {
+    JobHits h;
+    if (!p.m.fileJob.Busy() || !p.m.fileJob.Now().running) return h;
+    h.on = true;
+    h.r = Rect((p.area.left + p.area.right - kJobW) / 2, p.area.bottom - kJobH - 4, kJobW, kJobH);
+    h.stop = Rect(h.r.right - kJobStop - 8, (h.r.top + h.r.bottom - kJobStop) / 2, kJobStop, kJobStop);
+    if (!take) return h; // a menu over it takes the presses instead
+    h.x = p.ui.Button(Ui::Id("sh.job.stop"), h.stop);
+    p.ui.Button(Ui::Id("sh.job"), h.r); // the rest of the pill: nothing under it
+    return h;
+}
+
+float JobPill(PageCtx& p, const JobHits& h) { // a copy, move, zip or convert under way: how far, and a way to stop it. returns its height
+    Model& m = p.m;
+    if (!h.on) return 0;
+    sys::FileJob::State s = m.fileJob.Now();
+    Ui& ui = p.ui;
+    Canvas& c = ui.C();
+    const Theme& t = p.shell;
+    constexpr float kBarH = 3, kPad = 16;
+    static const wchar_t* const kVerbs[] = {L"Copying", L"Moving", L"Zipping", L"Converting"};
+    float k = s.total ? (float)((double)s.bytes / (double)s.total) : 0;
+    float shown = ui.Smooth(Ui::Id("sh.job.bar"), k, 10);
+    const D2D1_RECT_F& r = h.r;
+    c.Fill(Inset(r, -2, -2), kJobH / 2 + 2, Color{0, 0, 0, 0.18f});
+    c.Fill(r, kJobH / 2, t.cardHi.Mix(t.bg, 0.2f).Alpha(1));
+    c.Stroke(r, kJobH / 2, t.hairTop, 1);
+    std::wstring line = kVerbs[(std::clamp)((int)s.kind, 0, 3)];
+    if (s.count > 1) line += L" " + std::to_wstring((std::min)(s.files + 1, s.count)) + L" of " + std::to_wstring(s.count);
+    else if (!s.now.empty()) line += L" " + s.now;
+    line += L"  ·  " + std::to_wstring((int)(shown * 100 + 0.5f)) + L"%";
+    c.Text(line, {r.left + kPad, r.top, h.stop.left - 6, r.bottom - kBarH}, Weight::Medium, 12, t.text);
+    D2D1_RECT_F track = {r.left + kPad, r.bottom - 9, h.stop.left - 6, r.bottom - 9 + kBarH};
+    c.Fill(track, kBarH / 2, t.track);
+    c.Fill({track.left, track.top, track.left + (track.right - track.left) * shown, track.bottom}, kBarH / 2, t.accent);
+    D2D1_POINT_2F o = {(h.stop.left + h.stop.right) / 2, (h.stop.top + h.stop.bottom) / 2};
+    float hv = ui.Smooth(Ui::Id("sh.job.stop.h"), h.x.hover ? 1.0f : 0, 16);
+    c.Dot(o, kJobStop / 2, sheet::kDanger.Alpha(0.22f * hv));
+    c.Icon(glyph::Close, o, 14, t.textDim.Mix(sheet::kDanger, hv));
+    if (h.x.clicked) m.fileJob.Cancel(); // what's done stays; a half-written file goes
+    if (shown < k - 0.002f) ui.KeepAlive(); // the bar catches up between the worker's notices
+    return kJobH + 8;
+}
+
+void ToastPill(PageCtx& p, float lift) {
     View& v = V();
     Ui& ui = p.ui;
     double age = ui.Now() - v.toastAt;
@@ -286,8 +339,9 @@ void ToastPill(PageCtx& p) {
     Canvas& c = ui.C();
     const Theme& t = p.shell;
     float a = anim::Clamp01((float)(kToastSec - age) / 0.3f) * anim::Clamp01((float)age / 0.12f); // in quickly, out softly
-    float w = c.Measure(v.toast, Weight::Medium, 12) + 40;
-    D2D1_RECT_F r = Rect((p.area.left + p.area.right - w) / 2, p.area.bottom - 40, w, 30);
+    constexpr float kToastSlack = 8; // a box exactly the measured width trims its end
+    float w = (std::min)(c.Measure(v.toast, Weight::Medium, 12) + 40 + kToastSlack, Width(p.area)); // a long reason is cut, not spilled
+    D2D1_RECT_F r = Rect((p.area.left + p.area.right - w) / 2, p.area.bottom - 40 - lift, w, 30);
     c.Fill(r, 15, t.accent.Alpha(a));
     c.Icon(glyph::Check, {r.left + 18, (r.top + r.bottom) / 2}, 15, t.onAccent.Alpha(a), true);
     c.Text(v.toast, {r.left + 30, r.top, r.right - 10, r.bottom}, Weight::Medium, 12, t.onAccent.Alpha(a));
@@ -305,7 +359,7 @@ void ShelfToast(const wchar_t* text) { toastAsk = text; }
 void ShelfClosed() {
     View& v = V();
     v.preview = v.menu = v.carry = 0;
-    v.clearMenu = false;
+    v.clearMenu = v.convMenu = false;
     v.carrySlot = -1;
 }
 
@@ -327,6 +381,7 @@ void DrawShelf(PageCtx& p) {
     if (v.preview && !m.shelf.Find(v.preview)) v.preview = 0;
     if (v.menu && !m.shelf.Find(v.menu)) v.menu = 0;
     bool noting = m.shelfField == Model::kShelfNote;
+    JobHits job = v.preview || noting ? JobHits{} : JobPress(p, !v.menu && !v.clearMenu); // an open card or a note owns the bottom edge
     bool live = !v.preview && !v.menu && !v.clearMenu && !noting; // an overlay up: the grid under it is still
     const auto& items = m.shelf.Items();
 
@@ -360,7 +415,8 @@ void DrawShelf(PageCtx& p) {
     Hot(p, grid); // over the cards: the bin must stay in sight
     if (v.preview) Preview(p, a, !v.menu && !v.clearMenu && !noting);
     Ghost(p); // over the open card too: a file carried out of it
+    float lift = JobPill(p, job); // under the menus
     if (v.menu || v.clearMenu) Menu(p, a);
     if (noting) NoteBar(p, a);
-    ToastPill(p);
+    ToastPill(p, lift);
 }

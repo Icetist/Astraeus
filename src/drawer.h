@@ -13,6 +13,8 @@
 #include "config.h"
 #include "model.h"
 #include "clipstudio.h"
+#include "shot_editor.h"
+#include "shot_overlay.h"
 #include "stage.h"
 #include "theme.h"
 #include "ui.h"
@@ -70,8 +72,25 @@ public:
     HANDLE DeskWait() const;
     void DeskFrame();
     static bool DeskFront(HWND w);
+    bool CapNeeds() const; // the capture overlay or the screenshot editor has a frame to draw
+    HANDLE CapWait() const;
+    void CapFrame();
+    void CapKey(WPARAM which, LPARAM combo); // a capture key pressed, or picked on the page
 
 private:
+    // screenshots and recording (drawer_capture.cpp)
+    std::unique_ptr<ShotOverlay> shotPick; // the screens held still while an area is picked
+    std::unique_ptr<ShotEditor> shotEdit;
+    int shotUse = 0, capPending = 0; // what the pick is for; what's asked once the panel has gone
+    std::wstring peekShot, peekRec; // a notice's picture or recording: a tap opens it
+    void CapSync(); // the keys follow the page: taken while it has them, given back otherwise
+    void CapAsk(int what); // from a key or the page: the panel steps aside first
+    void CapGrab(); // the screens caught, the overlay up
+    void CapPicked(); // what the overlay gave back: saved, copied, edited, or recorded
+    void OpenShot(const std::wstring& path); // a saved picture in the editor
+    void RecStart(const sys::rec::Scene& scene);
+    void RecStop();
+    void RecTick(); // once a second while recording: the chip's time, and a stop if the disk gave up
     std::unique_ptr<DeskPill> desk; // the long pill: its own window, on its own edge
     std::vector<std::unique_ptr<DeskPill>> extraDesks; // pills on other monitors when every-screen is on
     int deskEveryNow = -1; // the every-screen option the pills were made for; -1 none yet, so the first second after a start makes them
@@ -111,7 +130,7 @@ private:
     void Reserve(bool on, bool force = false); // that reservation, as a shell appbar
     void SyncReserve(bool force = false) { Reserve(WantReserve(), force); }
     static constexpr UINT kBarMsg = WM_APP + 62; // the shell's appbar notices
-    enum : UINT_PTR { kHoverTimer = 1, kCloseTimer, kReleaseTimer, kPeekTimer, kDevTimer, kFollowTimer, kTrimTimer = 8, kFullTimer, kGreetTimer, kDeskTimer, kAdoptTimer, kPasteTimer, kLongTimer, kForcedTimer }; // all one-shot; 7 is the model's
+    enum : UINT_PTR { kHoverTimer = 1, kCloseTimer, kReleaseTimer, kPeekTimer, kDevTimer, kFollowTimer, kTrimTimer = 8, kFullTimer, kGreetTimer, kDeskTimer, kAdoptTimer, kPasteTimer, kLongTimer, kForcedTimer, kCapTimer }; // all one-shot; 7 is the model's
     static constexpr UINT kAdoptMsg = WM_APP + 60; // a hover strip on another screen asks the panel to come over
     static constexpr float kStrip = 3; // idle bezel height in dips, just enough to catch the mouse
     static constexpr UINT kShelfMsg = WM_APP + 61; // the shelf page asked for a drag out, run after the frame: it's modal
@@ -129,6 +148,9 @@ private:
     void DropDone(IDataObject* data);
     void ShelfOut(); // the modal drag of one shelf item to wherever the user lets go
     void ShelfPaste(); // a card onto the clipboard, then ctrl+v into the app that was in front
+    void ShelfSend(); // a card's files copied, moved, zipped or converted; the folder picker first when there's nowhere to send them
+    void ShelfLand(uint64_t id, const std::vector<size_t>& picks, const sys::DropChoice& c); // a drag let go in one of the shelf's own modes: the job runs into the folder under the mouse
+    void FileJobNews(); // the job moved on: the bar redrawn; or it finished: cards follow, new files land, a word on how it went
     void ShelfKey(WPARAM ch); // a character for the shelf's search or note field
     HWND pasteTo = nullptr; // where that ctrl+v goes, checked again when it's sent
     HPOWERNOTIFY acNote = nullptr, batNote = nullptr; // plugged in or out, battery percent: laptops only

@@ -28,6 +28,44 @@ constexpr float kShapeRate = 12, kShapeFlat = 8; // changing over between its tw
 constexpr float kBlurSigma = 22;
 constexpr float kInkToBlack = 0.52f, kInkToWhite = 0.42f; // apart, so a mid gray wallpaper doesn't flip it back and forth
 constexpr float kTextBox = 16; // text box height at the base size
+
+class DropHandOff final : public IDropTarget { // a drag over the pill: the panel drops open on the shelf, the pill steps aside, and the drag lands there
+public:
+    explicit DropHandOff(DeskPill* p) : pill(p) {}
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void** out) override {
+        if (id == IID_IUnknown || id == IID_IDropTarget) {
+            *out = static_cast<IDropTarget*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *out = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return (ULONG)InterlockedIncrement(&refs); }
+    ULONG STDMETHODCALLTYPE Release() override {
+        LONG n = InterlockedDecrement(&refs);
+        if (!n) delete this;
+        return (ULONG)n;
+    }
+    HRESULT STDMETHODCALLTYPE DragEnter(IDataObject*, DWORD, POINTL, DWORD* effect) override {
+        *effect = DROPEFFECT_NONE; // never taken here: once the panel is down, ole finds it under the mouse
+        if (pill && pill->onDrag) pill->onDrag();
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE DragOver(DWORD, POINTL, DWORD* effect) override {
+        *effect = DROPEFFECT_NONE;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE DragLeave() override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE Drop(IDataObject*, DWORD, POINTL, DWORD* effect) override {
+        *effect = DROPEFFECT_NONE;
+        return S_OK;
+    }
+    DeskPill* pill; // cleared before the pill goes, ole may still hold a reference
+
+private:
+    LONG refs = 1;
+};
 constexpr float kBaseThick = 34; // the thickness its type is designed at
 constexpr UINT kGlassMaxPx = 1024; // blurred anyway: a small decode
 constexpr float kArtInset = 8; // the cover: the pill's thickness less this
@@ -104,6 +142,11 @@ DeskPill::DeskPill(Model& m) : model(m), dev(std::make_shared<SharedDev>()) {}
 
 DeskPill::~DeskPill() {
     FreeDev();
+    if (handOff) {
+        RevokeDragDrop(hwnd);
+        static_cast<DropHandOff*>(handOff)->pill = nullptr;
+        handOff->Release();
+    }
     if (hwnd) DestroyWindow(hwnd);
 }
 
@@ -121,6 +164,9 @@ bool DeskPill::Create() {
     if (!hwnd) return false;
     BOOL off = TRUE;
     DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &off, sizeof(off));
+    auto* drop = new DropHandOff(this); // it sits on the edge the panel drops from: a dragged file has to get through it
+    if (SUCCEEDED(RegisterDragDrop(hwnd, drop))) handOff = drop;
+    else drop->Release();
     return true;
 }
 

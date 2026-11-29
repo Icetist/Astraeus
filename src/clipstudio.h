@@ -47,7 +47,9 @@ private:
         bool done = false, ok = false; // a save or rename finished
         int kind = 0; // 1 saved over, 2 saved a copy, 3 renamed, 4 copied small
         std::wstring text, newPath;
-        std::atomic<int> pct{-1}; // a clip being made: how far along
+        std::atomic<int> pct{-1}; // a clip being made: how far along; kPctReady while its sound is still being read
+        HWND orphan = nullptr; // the studio was left while it saved: the panel is told instead, when it's done
+        bool told = false; // the panel has been told: never twice, whichever of the worker and the leaving studio gets there first
         std::shared_ptr<const sys::audiofx::Pcm> sound, song; // read off the ui thread, handed over here
         bool soundDone = false, songDone = false;
         std::vector<double> beats;
@@ -58,6 +60,8 @@ private:
     };
 
     static LRESULT CALLBACK Proc(HWND, UINT, WPARAM, LPARAM);
+    static void Finish(const std::shared_ptr<Work>& w, HWND to); // a worker's done: the studio hears it, or the panel when the studio was left meanwhile
+    static void TellPanel(HWND panel, const Work& w); // what a save that outlived the studio says, posted to the panel
     LRESULT Handle(UINT msg, WPARAM wp, LPARAM lp);
     bool MakeDev(UINT pxW, UINT pxH);
     bool MakeEngine();
@@ -102,6 +106,7 @@ private:
     void SplitHere();
     void RemoveHere();
     bool Framing() const { return tab == kTabFrame; } // the picture can be moved, sized and turned in the frame, with what's left out showing faintly
+    void PoseNow(const clipedit::Pose& p); // the frame changed at the playhead: a spot there when it moves, the clip held still for it
     int frameKind = 0; // dragging: 1 the picture, 2 its size, 3 its turn
     float grabZoom = 1, grabAngle = 0, grabDist = 1, grabTurn = 0;
     float quietAmt = 0.5f; // how readily a stretch counts as silent

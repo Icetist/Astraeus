@@ -162,6 +162,31 @@ bool Shelf::Land(Haul& h) {
     return true;
 }
 
+bool Shelf::AddFiles(const std::vector<std::wstring>& paths) {
+    if (paths.empty()) return false;
+    Haul h;
+    h.files = paths;
+    return Land(h);
+}
+
+void Shelf::Relocate(const std::wstring& from, const std::wstring& to) {
+    bool moved = false;
+    for (auto& it : items)
+        for (auto& f : it.files) {
+            if (f.owned || f.path.size() < from.size() || _wcsnicmp(f.path.c_str(), from.c_str(), from.size()) != 0) continue;
+            if (f.path.size() == from.size()) {
+                f.path = to;
+                f.name = PathFindFileNameW(to.c_str()); // a clash may have renamed it on the way
+            } else if (f.path[from.size()] == L'\\') {
+                f.path = to + f.path.substr(from.size()); // inside a folder that moved
+            } else {
+                continue;
+            }
+            moved = true;
+        }
+    if (moved) Changed();
+}
+
 void Shelf::Push(ShelfItem item) {
     auto same = std::find_if(items.begin(), items.end(), [&](const ShelfItem& o) { return Same(o, item); });
     if (same != items.end()) { // again: it moves to the front with its count, keeping its pin, note and previews
