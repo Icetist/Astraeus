@@ -6,6 +6,7 @@
 // page's end, on esc, when the mouse is taken back, or at a size that would no longer fit in memory comfortably.
 #include "sys_scroll.h"
 
+#include <ole2.h> // before uiautomation: windows.h is lean here, without com
 #include <uiautomation.h>
 #include <wrl/client.h>
 
