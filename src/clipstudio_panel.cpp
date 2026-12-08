@@ -30,6 +30,8 @@ constexpr double kTakeSettle = 0.6; // a take this old, with the clip stopped: t
 constexpr float kVolMax = 1.5f; // volumes go to 150%
 constexpr float kSpeeds[] = {0.25f, 0.5f, 0.75f, 1, 1.5f, 2, 4};
 const wchar_t* const kSpeedNames[] = {L"0.25×", L"0.5×", L"0.75×", L"1×", L"1.5×", L"2×", L"4×"};
+constexpr float kLapses[] = {1, 8, 16, 32, 64}; // a timelapse: the whole clip at once; 1 is off
+const wchar_t* const kLapseNames[] = {L"Off", L"8×", L"16×", L"32×", L"64×"};
 
 double Now() {
     static LARGE_INTEGER freq = [] { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return f; }();
@@ -111,7 +113,28 @@ void ClipStudio::PanelSpeed(const Theme& t, const D2D1_RECT_F& r) {
     y += 6;
     c.Text(L"Split the timeline to give a part its own speed,", Rect(x, y, w, kLine), Weight::Regular, kSmall, t.textDim);
     c.Text(L"or to leave it out. Click a part to pick it.", Rect(x, y + kLine, w, kLine), Weight::Regular, kSmall, t.textDim);
-    y += 2 * kLine;
+    y += 2 * kLine + 18;
+    c.TextSp(L"TIMELAPSE", Rect(x, y, w, 14), Weight::Medium, 10, t.textLow, 1.4f);
+    y += 20;
+    float lapse = cut.pieces.front().speed; // on when every part runs at one of its speeds
+    for (const Piece& q : cut.pieces)
+        if (q.speed != lapse) lapse = 0;
+    constexpr float kLapseN = (float)std::size(kLapses);
+    float lw = (w - (kLapseN - 1) * kChipGap) / kLapseN;
+    for (int k = 0; k < (int)std::size(kLapses); ++k) {
+        D2D1_RECT_F chip = Rect(x + k * (lw + kChipGap), y, lw, kChipH);
+        bool on = k == 0 ? lapse < kLapses[1] : lapse == kLapses[k];
+        if (w::Chip(ui, t, Ui::Id("cs.lapse", k), chip, kLapseNames[k], on) && !busy) {
+            for (Piece& q : cut.pieces) q.speed = kLapses[k];
+            cut.game = k == 0 ? 1.0f : 0.0f; // sped up this far its sound is only noise: it can be brought back on the sound tab
+            Commit();
+        }
+        ui.Name(k == 0 ? std::wstring(L"Timelapse off") : std::wstring(L"Timelapse ") + kLapseNames[k]);
+        Tip(chip, k == 0 ? L"Every part back at its recorded speed" : L"The whole clip sped up this much, its own sound left out");
+    }
+    y += kChipH + 10;
+    c.Text(L"Hours of a recording into a minute or two.", Rect(x, y, w, kLine), Weight::Regular, kSmall, t.textDim);
+    y += kLine;
     panelContent = y - r.top;
 }
 

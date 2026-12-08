@@ -1277,7 +1277,7 @@ void ClipStudio::Frame(const Theme& t) {
         }
         int pi = clipedit::PieceAt(cut, at);
         float rate = pi >= 0 && Edited() ? cut.pieces[(size_t)pi].speed : 1.0f;
-        if (rate != rateNow && SUCCEEDED(engine->SetPlaybackRate(rate))) rateNow = rate;
+        if (rate != rateNow) engine->SetPlaybackRate(rate), rateNow = rate; // once per change: a timelapse's rate past what the player can show plays at the old one, without asking every frame
     }
     if (cut.song != songFor) { // the edit's song changed, or undo brought one back: its sound and beats
         songFor = cut.song;

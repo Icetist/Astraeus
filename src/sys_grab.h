@@ -29,5 +29,7 @@ Picture Crop(const Picture& p, const RECT& r); // r in the picture's own pixels,
 enum Format { kPng, kJpg, kJxr };
 bool Save(const Picture& p, const std::wstring& path, int format, int quality); // quality 1..100 for jpg; jxr keeps the hdr when there's any
 bool Copy(HWND owner, const Picture& p); // onto the clipboard as png and as a bitmap: everything pastes one of them
+bool Text(const Picture& p, std::wstring& out); // the words in it, line by line, read by windows on this pc; blocks: call it off the ui thread
+bool CopyText(HWND owner, const std::wstring& s);
 
 }

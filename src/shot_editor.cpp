@@ -60,8 +60,35 @@ const wchar_t* const kToolHints[ShotEditor::kTools] = {L"Click a mark to pick it
                                                        L"Drag over what should be unreadable",
                                                        L"Drag over what should be hidden in blocks",
                                                        L"Click to place 1, 2, 3 in order",
-                                                       L"Drag the part to keep bright: the rest dims"};
+                                                       L"Drag the part to keep bright: the rest dims"}; // every tool: I takes a colour off the picture, G puts a backdrop round it
 const wchar_t kToolKeys[ShotEditor::kTools] = {L'V', L'C', L'P', L'H', L'A', L'L', L'R', L'O', L'T', L'B', L'X', L'N', L'S'};
+const uint32_t kBackdrops[][2] = {{0x7F5AF0, 0x2CB1BC}, {0xFF8A00, 0xE52E71}, {0x00C6FF, 0x0072FF}, {0x232526, 0x5A5F66}, {0xF5F7FA, 0xC3CFE2}}; // corner to corner
+constexpr int kBackdropN = (int)std::size(kBackdrops);
+constexpr float kBackdropPad = 0.07f, kBackdropMinPad = 32, kBackdropRound = 0.22f; // padding as a share of the longer side; the corners' round as a share of the padding
+constexpr int kShadowLayers = 6;
+constexpr float kShadowAlpha = 0.06f, kShadowGrow = 0.08f, kShadowDrop = 0.04f; // each layer a little wider and lower: a soft shadow without a blur
+constexpr float kBackSwatch = 26;
+
+float BackPad(float w, float h) { return (std::max)(kBackdropMinPad, std::round((std::max)(w, h) * kBackdropPad)); }
+
+D2D1_COLOR_F Rgb(uint32_t c, float a) { return D2D1::ColorF(((c >> 16) & 255) / 255.0f, ((c >> 8) & 255) / 255.0f, (c & 255) / 255.0f, a); }
+
+void Backdrop(ID2D1DeviceContext* ctx, const D2D1_RECT_F& in, float pad, int which) { // the gradient round the picture and a shadow under it, in whatever space ctx draws
+    D2D1_RECT_F out = {in.left - pad, in.top - pad, in.right + pad, in.bottom + pad};
+    const uint32_t* g = kBackdrops[(which - 1) % kBackdropN];
+    D2D1_GRADIENT_STOP stops[2] = {{0, Rgb(g[0], 1)}, {1, Rgb(g[1], 1)}};
+    ComPtr<ID2D1GradientStopCollection> sc;
+    ComPtr<ID2D1LinearGradientBrush> lb;
+    if (SUCCEEDED(ctx->CreateGradientStopCollection(stops, 2, &sc)) && SUCCEEDED(ctx->CreateLinearGradientBrush({{out.left, out.top}, {out.right, out.bottom}}, sc.Get(), &lb)))
+        ctx->FillRectangle(out, lb.Get());
+    ComPtr<ID2D1SolidColorBrush> sh;
+    if (FAILED(ctx->CreateSolidColorBrush(Rgb(0, kShadowAlpha), &sh))) return;
+    float r = pad * kBackdropRound;
+    for (int i = kShadowLayers; i >= 1; --i) {
+        float s = pad * kShadowGrow * i, drop = pad * kShadowDrop * i;
+        ctx->FillRoundedRectangle({{in.left - s * 0.6f, in.top - s * 0.2f + drop, in.right + s * 0.6f, in.bottom + s + drop}, r + s, r + s}, sh.Get());
+    }
+}
 
 double Seconds() {
     static LARGE_INTEGER freq = [] { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return f; }();
@@ -412,16 +439,24 @@ void ShotEditor::DrawMarks(const std::vector<Mark>& marks) {
 void ShotEditor::Stage(const Theme& t) {
     Canvas& c = *canvas;
     D2D1_RECT_F view = tool == kCrop ? D2D1_RECT_F{0, 0, (float)pic.w, (float)pic.h} : Crop();
-    float fit = (std::min)({(stage.right - stage.left) / (view.right - view.left), (stage.bottom - stage.top) / (view.bottom - view.top), kFitMax});
+    float bp = now.backdrop && tool != kCrop ? BackPad(view.right - view.left, view.bottom - view.top) : 0; // the backdrop's room, picture pixels
+    float fit = (std::min)({(stage.right - stage.left) / (view.right - view.left + 2 * bp), (stage.bottom - stage.top) / (view.bottom - view.top + 2 * bp), kFitMax});
     if (fitted) zoom = fit, pan = {};
     D2D1::Matrix3x2F m = View();
     D2D1_POINT_2F a = m.TransformPoint({view.left, view.top}), b = m.TransformPoint({view.right, view.bottom});
     D2D1_RECT_F onScreen = {a.x, a.y, b.x, b.y};
     c.PushClip({0, kToolBarTop + kToolBarH, W, H - kStyleBottom - kStyleH}); // the picture can pan under the bars, never over them
-    c.Fill(Inset(onScreen, -kShadow * 0.35f, -kShadow * 0.35f), 6, Color{0, 0, 0, 0.18f}); // a soft lift under the picture
-    c.Fill(Inset(onScreen, -2, -2), 3, Color{0, 0, 0, 0.25f});
+    if (bp > 0) {
+        Backdrop(ctx.Get(), onScreen, bp * zoom, now.backdrop); // as the file will have it
+    } else {
+        c.Fill(Inset(onScreen, -kShadow * 0.35f, -kShadow * 0.35f), 6, Color{0, 0, 0, 0.18f}); // a soft lift under the picture
+        c.Fill(Inset(onScreen, -2, -2), 3, Color{0, 0, 0, 0.25f});
+    }
     ctx->SetTransform(m);
-    ctx->PushAxisAlignedClip(view, D2D1_ANTIALIAS_MODE_ALIASED);
+    ComPtr<ID2D1RoundedRectangleGeometry> round;
+    bool rounded = bp > 0 && SUCCEEDED(gfx::D2D()->CreateRoundedRectangleGeometry({view, bp * kBackdropRound, bp * kBackdropRound}, &round));
+    if (rounded) ctx->PushLayer(D2D1::LayerParameters(D2D1::InfiniteRect(), round.Get()), nullptr); // its corners rounded, as saved
+    else ctx->PushAxisAlignedClip(view, D2D1_ANTIALIAS_MODE_ALIASED);
     ctx->DrawBitmap(image.Get(), D2D1::RectF(0, 0, (float)pic.w, (float)pic.h), 1, zoom >= 2 ? D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR : D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC); // zoomed in, pixels stay square
     std::vector<Mark> effects = now.marks;
     if (drawing && Effect(draft.kind)) effects.push_back(draft);
@@ -435,7 +470,8 @@ void ShotEditor::Stage(const Theme& t) {
         float x = draft.pts[0].x + c.Measure(last, Weight::Semi, draft.width) + 2, y = draft.pts[0].y + rows * draft.width * kTextLine;
         c.Line({x, y + draft.width * 0.15f}, {x, y + draft.width * 1.2f}, t.accentHi, (std::max)(1.5f, 2 / zoom));
     }
-    ctx->PopAxisAlignedClip();
+    if (rounded) ctx->PopLayer();
+    else ctx->PopAxisAlignedClip();
     float px = 1 / zoom; // one screen dip, in picture pixels
     if (drawing && Effect(draft.kind) && draft.pts.size() >= 2) c.Stroke(Box(draft.pts.front(), draft.pts.back()), 0, Color{1, 1, 1, 0.8f}, 1.5f * px);
     if (selected >= 0 && selected < (int)now.marks.size()) { // the picked mark's bounds
@@ -505,22 +541,44 @@ void ShotEditor::DrawSide(const Theme& t) { // the bar along the bottom: colours
     c.Fill(bar, kStyleH / 2, t.cardHi.Mix(t.bg, 0.35f).Alpha(1));
     c.StrokeV(bar, kStyleH / 2, t.hairTop, t.hairBot, 1);
     float mid = (bar.top + bar.bottom) / 2, x = bar.left + 22;
-    for (int i = 0; i < kColours; ++i) {
+    for (int i = 0; i < kColours + (hasPicked ? 1 : 0); ++i) { // the palette, then the colour taken off the picture
+        if (i == kColours) x += 4; // the picked one stands a little apart
         D2D1_POINT_2F o = {x + kSwatch / 2, mid};
         uint32_t id = Ui::Id("se.col", i);
         Ui::Hit h = ui.Button(id, {o.x - kSwatch / 2 - 3, mid - kSwatch / 2 - 3, o.x + kSwatch / 2 + 3, mid + kSwatch / 2 + 3});
         bool on = colour == i;
         if (on) c.Ring(o, kSwatch / 2 + 3.5f, t.accentHi, 2);
-        c.Dot(o, kSwatch / 2 * (h.hover ? 1.1f : 1.0f), Color::Rgb(kPalette[i]));
+        Color ink = i < kColours ? Color::Rgb(kPalette[i]) : picked;
+        c.Dot(o, kSwatch / 2 * (h.hover ? 1.1f : 1.0f), ink);
         c.Ring(o, kSwatch / 2, Color{1, 1, 1, 0.18f}, 1);
         if (h.clicked) {
             colour = i;
-            if (selected >= 0 && selected < (int)now.marks.size() && !Effect(now.marks[(size_t)selected].kind)) now.marks[(size_t)selected].col = Color::Rgb(kPalette[i]), Commit(); // a picked mark takes the colour too
-            if (typing) draft.col = Color::Rgb(kPalette[i]);
+            if (selected >= 0 && selected < (int)now.marks.size() && !Effect(now.marks[(size_t)selected].kind)) now.marks[(size_t)selected].col = ink, Commit(); // a picked mark takes the colour too
+            if (typing) draft.col = ink;
         }
         x += kSwatch + kSwatchGap;
     }
     x += 10;
+    c.Line({x, mid - 14}, {x, mid + 14}, t.line, 1, false);
+    x += 16;
+    { // the backdrop: off, then each gradient in turn
+        D2D1_RECT_F r = {x, mid - kBackSwatch / 2, x + kBackSwatch, mid + kBackSwatch / 2};
+        Ui::Hit h = ui.Button(Ui::Id("se.back"), Inset(r, -3, -3));
+        ui.Name(L"Backdrop");
+        if (now.backdrop) {
+            const uint32_t* g = kBackdrops[(now.backdrop - 1) % kBackdropN];
+            c.Fill(r, 7, Color::Rgb(g[0]));
+            c.Fill({(r.left + r.right) / 2, r.top, r.right, r.bottom}, 7, Color::Rgb(g[1]));
+            c.Fill(Inset(r, 7, 7), 2, Color{1, 1, 1, 0.9f}); // the picture on it
+        } else {
+            c.Stroke(r, 7, h.hover ? t.text : t.textDim, 1.5f);
+            c.Line({r.left + 6, r.bottom - 6}, {r.right - 6, r.top + 6}, h.hover ? t.text : t.textDim, 1.5f);
+        }
+        if (h.hover) c.Ring({(r.left + r.right) / 2, mid}, kBackSwatch / 2 + 6, t.accentHi.Alpha(0.6f), 1.5f);
+        if (h.clicked) now.backdrop = (now.backdrop + 1) % (kBackdropN + 1), fitted = true, Commit();
+        x += kBackSwatch + 10;
+    }
+    x += 6;
     c.Line({x, mid - 14}, {x, mid + 14}, t.line, 1, false);
     x += 16;
     for (int i = 0; i < kSizes; ++i) {
@@ -577,13 +635,13 @@ void ShotEditor::Frame(const Theme& t) {
             if (selected >= 0) moving = true, grabAt = p, grabPts = now.marks[(size_t)selected].pts;
         } else if (tool == kText) {
             if (typing) EndText(true);
-            else draft = {kText, {p}, Color::Rgb(kPalette[colour]), kTextSizes[size]}, typing = true;
+            else draft = {kText, {p}, Ink(), kTextSizes[size]}, typing = true;
         } else if (tool == kNumber) {
-            now.marks.push_back({kNumber, {p}, Color::Rgb(kPalette[colour]), kNumberR[size], L"", nextNumber++});
+            now.marks.push_back({kNumber, {p}, Ink(), kNumberR[size], L"", nextNumber++});
             Commit();
         } else {
             float w = tool == kBlur ? kBlurSigma[size] : tool == kPixel ? kPixelBlock[size] : kWidths[size];
-            draft = {tool, {p, p}, Color::Rgb(kPalette[colour]), w};
+            draft = {tool, {p, p}, Ink(), w};
             if (tool == kPen || tool == kMarker) draft.pts.pop_back();
             drawing = true;
         }
@@ -676,14 +734,32 @@ void ShotEditor::Frame(const Theme& t) {
     }
 }
 
+Color ShotEditor::Ink() const { return colour < kColours ? Color::Rgb(kPalette[colour]) : picked; }
+
+void ShotEditor::PickColour(D2D1_POINT_2F p) {
+    LONG x = (LONG)std::floor(p.x), y = (LONG)std::floor(p.y);
+    if (x < 0 || y < 0 || (UINT)x >= pic.w || (UINT)y >= pic.h) return;
+    const uint8_t* s = pic.px.data() + ((size_t)y * pic.w + (size_t)x) * 4;
+    picked = {s[2] / 255.0f, s[1] / 255.0f, s[0] / 255.0f, 1};
+    hasPicked = true, colour = kColours;
+    if (selected >= 0 && selected < (int)now.marks.size() && !Effect(now.marks[(size_t)selected].kind)) now.marks[(size_t)selected].col = picked, Commit(); // as a swatch would
+    if (typing) draft.col = picked;
+    wchar_t hex[40];
+    swprintf_s(hex, L"Picked #%02X%02X%02X", s[2], s[1], s[0]);
+    Say(hex);
+}
+
 bool ShotEditor::Render(sys::grab::Picture& out) {
     D2D1_RECT_F k = Crop();
     UINT w = (UINT)std::lround(k.right - k.left), h = (UINT)std::lround(k.bottom - k.top);
     if (!w || !h) return false;
-    ComPtr<ID2D1Bitmap1> into, read;
+    float bp = now.backdrop ? BackPad((float)w, (float)h) : 0;
+    UINT fw = w + 2 * (UINT)bp, fh = h + 2 * (UINT)bp; // the file's size, the backdrop round it included
+    ComPtr<ID2D1Bitmap1> into, framed, read;
     D2D1_BITMAP_PROPERTIES1 tp = D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_TARGET, D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96, 96);
     D2D1_BITMAP_PROPERTIES1 rp = D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96, 96);
-    if (FAILED(ctx->CreateBitmap({w, h}, nullptr, 0, tp, &into)) || FAILED(ctx->CreateBitmap({w, h}, nullptr, 0, rp, &read))) return false;
+    if (FAILED(ctx->CreateBitmap({w, h}, nullptr, 0, tp, &into)) || FAILED(ctx->CreateBitmap({fw, fh}, nullptr, 0, rp, &read))) return false;
+    if (bp > 0 && FAILED(ctx->CreateBitmap({fw, fh}, nullptr, 0, tp, &framed))) return false;
     ctx->SetTarget(into.Get());
     ctx->SetDpi(96, 96); // a dip is a pixel: marks land exactly where they were put
     ctx->BeginDraw();
@@ -694,19 +770,32 @@ bool ShotEditor::Render(sys::grab::Picture& out) {
     DrawMarks(now.marks);
     ctx->SetTransform(D2D1::Matrix3x2F::Identity());
     HRESULT hr = ctx->EndDraw();
+    if (SUCCEEDED(hr) && framed) { // the backdrop, then the marked picture laid on it with its corners rounded
+        ctx->SetTarget(framed.Get());
+        ctx->BeginDraw();
+        ctx->Clear(D2D1::ColorF(0, 0, 0, 0));
+        D2D1_RECT_F in = {bp, bp, bp + (float)w, bp + (float)h};
+        Backdrop(ctx.Get(), in, bp, now.backdrop);
+        ComPtr<ID2D1BitmapBrush> brush;
+        if (SUCCEEDED(ctx->CreateBitmapBrush(into.Get(), &brush))) {
+            brush->SetTransform(D2D1::Matrix3x2F::Translation(bp, bp));
+            ctx->FillRoundedRectangle({in, bp * kBackdropRound, bp * kBackdropRound}, brush.Get());
+        }
+        hr = ctx->EndDraw();
+    }
     ctx->SetTarget(backBuf.Get());
     ctx->SetDpi(96 * scale, 96 * scale);
     if (FAILED(hr)) return false;
     D2D1_POINT_2U at = {0, 0};
-    D2D1_RECT_U all = {0, 0, w, h};
+    D2D1_RECT_U all = {0, 0, fw, fh};
     D2D1_MAPPED_RECT m;
-    if (FAILED(read->CopyFromBitmap(&at, into.Get(), &all)) || FAILED(read->Map(D2D1_MAP_OPTIONS_READ, &m))) return false;
+    if (FAILED(read->CopyFromBitmap(&at, framed ? framed.Get() : into.Get(), &all)) || FAILED(read->Map(D2D1_MAP_OPTIONS_READ, &m))) return false;
     out = {};
-    out.w = w, out.h = h, out.white = pic.white;
-    out.px.resize((size_t)w * h * 4);
-    for (UINT y = 0; y < h; ++y) memcpy(out.px.data() + (size_t)y * w * 4, m.bits + (size_t)y * m.pitch, (size_t)w * 4);
+    out.w = fw, out.h = fh, out.white = pic.white;
+    out.px.resize((size_t)fw * fh * 4);
+    for (UINT y = 0; y < fh; ++y) memcpy(out.px.data() + (size_t)y * fw * 4, m.bits + (size_t)y * m.pitch, (size_t)fw * 4);
     read->Unmap();
-    if (now.marks.empty() && pic.hdr.size() == (size_t)pic.w * pic.h * 4) out.hdr = sys::grab::Crop(pic, {(LONG)k.left, (LONG)k.top, (LONG)k.right, (LONG)k.bottom}).hdr; // unmarked: the hdr still holds
+    if (now.marks.empty() && !framed && pic.hdr.size() == (size_t)pic.w * pic.h * 4) out.hdr = sys::grab::Crop(pic, {(LONG)k.left, (LONG)k.top, (LONG)k.right, (LONG)k.bottom}).hdr; // unmarked: the hdr still holds
     return true;
 }
 
@@ -829,6 +918,10 @@ LRESULT ShotEditor::Handle(UINT msg, WPARAM wp, LPARAM lp) {
             if (selected >= 0 && selected < (int)now.marks.size()) now.marks.erase(now.marks.begin() + selected), selected = -1, Commit();
         } else if (wp == VK_RETURN && tool == kCrop) {
             tool = kSelect;
+        } else if (!ctrl && wp == 'I') { // the colour under the mouse becomes the ink
+            PickColour(ToPic(input.mouse));
+        } else if (!ctrl && wp == 'G') { // the next backdrop, or none
+            now.backdrop = (now.backdrop + 1) % (kBackdropN + 1), fitted = true, Commit();
         } else if (wp == VK_ESCAPE) {
             if (drawing) drawing = false, draft = {};
             else if (selected >= 0) selected = -1;

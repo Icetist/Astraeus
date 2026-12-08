@@ -39,6 +39,15 @@ void SaveNum(const wchar_t* name, int v) {
 
 void SaveFlag(const wchar_t* name, bool on) { SaveNum(name, on ? 1 : 0); }
 
+bool HasPrefs() {
+    HKEY k;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kRegKey, 0, KEY_READ, &k) != ERROR_SUCCESS) return false;
+    DWORD values = 0;
+    bool any = RegQueryInfoKeyW(k, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, &values, nullptr, nullptr, nullptr, nullptr) == ERROR_SUCCESS && values > 0;
+    RegCloseKey(k);
+    return any;
+}
+
 std::wstring ReadText(const wchar_t* name) {
     DWORD bytes = 0;
     if (RegGetValueW(HKEY_CURRENT_USER, kRegKey, name, RRF_RT_REG_SZ, nullptr, nullptr, &bytes) != ERROR_SUCCESS || bytes < sizeof(wchar_t)) return {};

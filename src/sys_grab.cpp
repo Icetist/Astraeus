@@ -12,9 +12,13 @@
 #include <wrl/client.h>
 
 #include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Graphics.Capture.h>
 #include <winrt/Windows.Graphics.DirectX.Direct3D11.h>
 #include <winrt/Windows.Graphics.DirectX.h>
+#include <winrt/Windows.Graphics.Imaging.h>
+#include <winrt/Windows.Media.Ocr.h>
+#include <winrt/Windows.Storage.Streams.h>
 #include <windows.graphics.capture.interop.h>
 #include <windows.graphics.directx.direct3d11.interop.h>
 
@@ -385,6 +389,57 @@ bool Save(const Picture& p, const std::wstring& path, int format, int quality) {
     s.Reset();
     if (FAILED(hr)) DeleteFileW(path.c_str()); // half a picture is no picture
     return SUCCEEDED(hr);
+}
+
+bool Text(const Picture& p, std::wstring& out) {
+    out.clear();
+    if (p.Empty()) return false;
+    try {
+        winrt::init_apartment(winrt::apartment_type::multi_threaded); // its own worker thread: the wait below is allowed there
+    } catch (...) {
+    }
+    try {
+        auto engine = winrt::Windows::Media::Ocr::OcrEngine::TryCreateFromUserProfileLanguages(); // the languages windows is set to, no download
+        if (!engine) return false;
+        Picture pic = p;
+        const UINT most = winrt::Windows::Media::Ocr::OcrEngine::MaxImageDimension();
+        while (pic.w > most || pic.h > most) { // too big to read whole: halved until it fits
+            Picture half;
+            half.w = pic.w / 2, half.h = pic.h / 2;
+            half.px.resize((size_t)half.w * half.h * 4);
+            for (UINT y = 0; y < half.h; ++y)
+                for (UINT x = 0; x < half.w; ++x) memcpy(&half.px[((size_t)y * half.w + x) * 4], &pic.px[((size_t)y * 2 * pic.w + x * 2) * 4], 4);
+            pic = std::move(half);
+        }
+        winrt::Windows::Storage::Streams::Buffer buf((uint32_t)pic.px.size());
+        memcpy(buf.data(), pic.px.data(), pic.px.size());
+        buf.Length((uint32_t)pic.px.size());
+        auto bmp = winrt::Windows::Graphics::Imaging::SoftwareBitmap::CreateCopyFromBuffer(buf, winrt::Windows::Graphics::Imaging::BitmapPixelFormat::Bgra8, (int32_t)pic.w, (int32_t)pic.h,
+                                                                                         winrt::Windows::Graphics::Imaging::BitmapAlphaMode::Premultiplied);
+        auto result = engine.RecognizeAsync(bmp).get();
+        for (const auto& line : result.Lines()) {
+            if (!out.empty()) out += L"\r\n";
+            out += line.Text().c_str();
+        }
+        return !out.empty();
+    } catch (...) {
+        return false;
+    }
+}
+
+bool CopyText(HWND owner, const std::wstring& s) {
+    if (s.empty() || !OpenClipboard(owner)) return false;
+    EmptyClipboard();
+    bool ok = false;
+    size_t bytes = (s.size() + 1) * sizeof(wchar_t);
+    if (HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE, bytes)) {
+        memcpy(GlobalLock(g), s.c_str(), bytes);
+        GlobalUnlock(g);
+        if (SetClipboardData(CF_UNICODETEXT, g)) ok = true;
+        else GlobalFree(g);
+    }
+    CloseClipboard();
+    return ok;
 }
 
 bool Copy(HWND owner, const Picture& p) {

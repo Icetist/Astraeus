@@ -184,22 +184,26 @@ void HttpCancel(std::atomic<bool>& stop, std::atomic<void*>& slot);
 }
 bool Online(); // any way out to the internet: a route lookup, nothing sent
 
-class Updater { // checks github releases, swaps in a newer exe
+class Updater { // checks github releases, stages a newer exe beside us; it takes our place once we've quit
 public:
     Updater();
     ~Updater();
     Updater(const Updater&) = delete;
     Updater& operator=(const Updater&) = delete;
     enum Result : WPARAM { kInstalled, kCurrent, kFailed, kDownloading, kOffline, kUnverified }; // wparam of msg; downloading only for manual checks. failed: github didn't answer; offline: no network at all; unverified: the download wasn't the release's own
-    void Check(HWND notify, UINT msg, bool manual = false); // background; posts kInstalled once the new exe is in place, a manual check also posts the other outcomes
+    void Check(HWND notify, UINT msg, bool manual = false); // background; posts kInstalled once the new exe is staged, a manual check also posts the other outcomes
     std::wstring Applied() const; // tag that was installed, or being fetched
 private:
     struct Impl;
     std::unique_ptr<Impl> impl;
 };
-bool FinishUpdate(); // at launch: clean up, true right after an update
+bool StartUpdate(bool boot = false); // a staged update waiting: start it, it takes our place once we've quit; false if it couldn't start
+bool ApplyUpdate(const wchar_t* cmdline); // first thing at launch: true when this is the staged copy putting itself in place, which then leaves
+bool HandOffUpdate(const wchar_t* cmdline); // once we're the one instance: a newer staged copy waiting is started to take our place, true if we should leave
+bool FinishUpdate(const wchar_t* cmdline); // at launch: clean up, true right after an update
 
 bool ReadFlag(const wchar_t* name, bool fallback); // persisted hkcu setting, fallback if missing
+bool HasPrefs(); // anything saved yet: astraeus (or halobar) has run here before
 void SaveFlag(const wchar_t* name, bool on);
 int ReadNum(const wchar_t* name, int fallback);
 std::wstring ClipText(); // clipboard text, empty if none

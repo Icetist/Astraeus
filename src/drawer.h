@@ -16,6 +16,7 @@
 #include "shot_editor.h"
 #include "shot_overlay.h"
 #include "stage.h"
+#include "sys_scroll.h"
 #include "theme.h"
 #include "ui.h"
 
@@ -86,7 +87,14 @@ private:
     void CapSync(); // the keys follow the page: taken while it has them, given back otherwise
     void CapAsk(int what); // from a key or the page: the panel steps aside first
     void CapGrab(); // the screens caught, the overlay up
-    void CapPicked(); // what the overlay gave back: saved, copied, edited, or recorded
+    void CapPicked(); // what the overlay gave back: saved, copied, edited, read, scrolled or recorded
+    void ShotDone(sys::grab::Picture pic, HMONITOR mon, int act, bool longShot = false); // a picture taken: copied, saved or into the editor
+    std::unique_ptr<sys::scroll::Capture> scrollShot; // a scrolling capture under way
+    HMONITOR scrollMon = nullptr;
+    void ScrollStart(const ShotOverlay::Pick& r);
+    void ScrollDone(int why); // why: a sys::scroll::End
+    void ReadText(sys::grab::Picture pic); // its words onto the clipboard, read off the ui thread
+    void TextDone(std::wstring* text);
     void OpenShot(const std::wstring& path); // a saved picture in the editor
     void RecStart(const sys::rec::Scene& scene);
     void RecStop();
@@ -112,6 +120,7 @@ private:
     bool BoardOn(HMONITOR m) const; // a dashboard has that screen now
     static constexpr int kBoardKey = 0x52A3; // ctrl+alt+d: the screen under the mouse between its dashboard and the desktop
     static constexpr int kBoardFocusKey = 0x52A4; // ctrl+alt+shift+d: the keyboard into its dashboard
+    static constexpr int kPillKey = 0x52A5; // ctrl+alt+h: the pill out of sight until pressed again
     void BoardKey();
     int layNow = Model::kLayHorizontal; // the layout the window is built for
     bool pinNow = false, floatNow = false; // and the options
@@ -130,7 +139,7 @@ private:
     void Reserve(bool on, bool force = false); // that reservation, as a shell appbar
     void SyncReserve(bool force = false) { Reserve(WantReserve(), force); }
     static constexpr UINT kBarMsg = WM_APP + 62; // the shell's appbar notices
-    enum : UINT_PTR { kHoverTimer = 1, kCloseTimer, kReleaseTimer, kPeekTimer, kDevTimer, kFollowTimer, kTrimTimer = 8, kFullTimer, kGreetTimer, kDeskTimer, kAdoptTimer, kPasteTimer, kLongTimer, kForcedTimer, kCapTimer }; // all one-shot; 7 is the model's
+    enum : UINT_PTR { kHoverTimer = 1, kCloseTimer, kReleaseTimer, kPeekTimer, kDevTimer, kFollowTimer, kTrimTimer = 8, kFullTimer, kGreetTimer, kDeskTimer, kAdoptTimer, kPasteTimer, kLongTimer, kForcedTimer, kCapTimer, kDodgeTimer }; // all one-shot; 7 is the model's
     static constexpr UINT kAdoptMsg = WM_APP + 60; // a hover strip on another screen asks the panel to come over
     static constexpr float kStrip = 3; // idle bezel height in dips, just enough to catch the mouse
     static constexpr UINT kShelfMsg = WM_APP + 61; // the shelf page asked for a drag out, run after the frame: it's modal
@@ -166,6 +175,15 @@ private:
     std::wstring PillSig() const; // what a still pill shows, to redraw only when that changes
     std::wstring pillSig;
     bool pageSet = false; // whoever opens the panel already chose its page
+    bool afterGame = false; // a game just ended: the next open lands on what it played
+    bool dodging = false; // the pill stepped aside: an empty region, so it neither shows nor takes a click
+    bool pillAway = false; // put away with its shortcut: aside until it's pressed again
+    ULONGLONG dodgeUntil = 0; // aside at least this long
+    RECT dodgeAt{}; // the spot it covered, screen pixels: it comes back once the mouse has left it
+    float flick = 0; // a sideways swipe on the pill, gathered until it's a real one
+    void Dodge(UINT ms);
+    void DodgeTick();
+    void EndDodge();
     bool pageAuto = false; // astraeus went to this page itself (a notice, the bubble, a drop, the greeting, the tour): never the one remembered
     void AutoPage(int p) { if (p != page && model.HasPage(p)) SetPage(p), pageAuto = true; }
     ULONGLONG wheelAt = 0; // last page step from the wheel, a swipe moves one page

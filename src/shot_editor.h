@@ -48,6 +48,7 @@ private:
     struct State {
         std::vector<Mark> marks;
         D2D1_RECT_F crop{}; // picture pixels; empty: all of it
+        int backdrop = 0; // 0 none; else a gradient round it, rounded corners and a shadow, in the file too
     };
 
     static LRESULT CALLBACK Proc(HWND, UINT, WPARAM, LPARAM);
@@ -99,7 +100,11 @@ private:
     bool leaveAsked = false; // esc with marks not saved: once more leaves without them
     int pending = 0; // a button's save, save as or copy: run after the frame, never inside its drawing
     int tool = kArrow;
-    int colour = 0, size = 1; // into the palette and the widths
+    int colour = 0, size = 1; // into the palette and the widths; colour past the palette: the picked one
+    Color picked{}; // a colour taken off the picture with I
+    bool hasPicked = false;
+    Color Ink() const;
+    void PickColour(D2D1_POINT_2F p); // the picture's colour there becomes the ink
     bool drawing = false; // a mark is being drawn
     Mark draft;
     int selected = -1;

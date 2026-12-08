@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cmath>
 #include <ctime>
+#include <thread>
 
 #include "glyphs.h"
 #include "pages.h"
@@ -310,28 +311,83 @@ void Drawer::CapPicked() {
     gfx::GiveBack();
     if (!r.ok) return;
     if (use == ShotOverlay::kRecord) return RecStart(Picked(r, model));
+    if (r.act == ShotOverlay::kActScroll) return ScrollStart(r);
     if (r.pic.Empty()) return;
+    if (r.act == ShotOverlay::kActText) return ReadText(std::move(r.pic));
+    ShotDone(std::move(r.pic), r.mon, r.act);
+}
+
+void Drawer::ShotDone(sys::grab::Picture pic, HMONITOR mon, int act, bool longShot) {
     int fmt = (std::clamp)(model.capFormat, 0, 2);
+    bool keep = act == ShotOverlay::kActKeep;
+    bool save = model.capSave || act == ShotOverlay::kActSave || keep; // asked for by name: done whatever the settings say
+    bool copy = model.capCopy || act == ShotOverlay::kActCopy || keep; // enter and the copy button always copy
     std::wstring path;
-    if (model.capSave) {
+    if (save) {
         std::wstring dir = Model::ShotFolder();
         if (!dir.empty()) {
-            path = FreeName(dir, L"Screenshot " + Stamp(), kShotExt[fmt]);
-            if (!sys::grab::Save(r.pic, path, fmt, model.capQuality)) path.clear();
+            path = FreeName(dir, (longShot ? L"Long screenshot " : L"Screenshot ") + Stamp(), kShotExt[fmt]);
+            if (!sys::grab::Save(pic, path, fmt, model.capQuality)) path.clear();
         }
     }
-    bool copied = model.capCopy && sys::grab::Copy(hwnd, r.pic);
+    bool copied = copy && sys::grab::Copy(hwnd, pic);
     ++model.capEpoch;
-    if (r.edit || model.capEdit) {
-        shotEdit = std::make_unique<ShotEditor>(r.mon, std::move(r.pic), fmt == sys::grab::kJxr ? std::wstring() : path, fmt == sys::grab::kJpg ? fmt : sys::grab::kPng,
+    if (act == ShotOverlay::kActEdit || (model.capEdit && !keep)) {
+        shotEdit = std::make_unique<ShotEditor>(mon, std::move(pic), fmt == sys::grab::kJxr ? std::wstring() : path, fmt == sys::grab::kJpg ? fmt : sys::grab::kPng,
                                                 model.capQuality); // a jxr keeps its hdr: the edit is saved as a new png
         if (!shotEdit->Ok()) shotEdit.reset();
         SyncDesk(); // the editor has the screen, or the pill comes back
         return;
     }
-    std::wstring title = copied ? L"Screenshot copied" : path.empty() ? L"Screenshot not saved" : L"Screenshot saved";
+    std::wstring what = longShot ? L"Long screenshot" : L"Screenshot";
+    std::wstring title = what + (copied ? L" copied" : path.empty() ? L" not saved" : L" saved");
     std::wstring detail = path.empty() ? (copied ? L"Paste it anywhere" : L"Turn on saving or copying on the Capture page") : copied ? L"Saved too  ·  tap to edit" : L"Tap to edit";
     if (Peek(title, detail, glyph::Image, Model::kPgCapture, path)) peekShot = path;
+}
+
+void Drawer::ScrollStart(const ShotOverlay::Pick& r) {
+    if (scrollShot) return;
+    Dodge(0); // out of the picture while the page moves
+    scrollMon = r.mon;
+    scrollShot = sys::scroll::Capture::Start(r.mon, r.rc, r.point, hwnd, WM_APP_SCROLLSHOT);
+    if (scrollShot) return;
+    if (!pillAway) EndDodge();
+    Peek(L"Scrolling capture couldn't start", L"This screen couldn't be read", glyph::Close, Model::kPgCapture);
+}
+
+void Drawer::ScrollDone(int why) {
+    sys::grab::Picture pic;
+    bool got = scrollShot && scrollShot->Take(pic);
+    scrollShot.reset();
+    if (!pillAway) EndDodge();
+    if (!got) {
+        const wchar_t* detail = why == sys::scroll::kNoScreen ? L"This screen couldn't be read"
+                              : why == sys::scroll::kLost     ? L"The page changed too much between views to join them. Try again once it's loaded"
+                                                              : L"That part didn't scroll. Click right on the page or list, then try again";
+        return void(Peek(why == sys::scroll::kLost ? L"Scrolling capture stopped" : L"Nothing scrolled", detail, glyph::Close, Model::kPgCapture));
+    }
+    ShotDone(std::move(pic), scrollMon, ShotOverlay::kActCopy, true);
+}
+
+void Drawer::ReadText(sys::grab::Picture pic) {
+    HWND to = hwnd;
+    try {
+        std::thread([to, p = std::move(pic)] {
+            auto* text = new std::wstring;
+            sys::grab::Text(p, *text);
+            if (!PostMessageW(to, WM_APP_SHOTTEXT, 0, reinterpret_cast<LPARAM>(text))) delete text;
+        }).detach(); // reading takes a moment: the panel never waits on it
+    } catch (...) {
+    }
+}
+
+void Drawer::TextDone(std::wstring* raw) {
+    std::unique_ptr<std::wstring> text(raw); // ours to free
+    constexpr size_t kFirstMax = 60; // the notice shows the first line, cut to this
+    bool copied = text && !text->empty() && sys::grab::CopyText(hwnd, *text);
+    std::wstring first = copied ? text->substr(0, text->find(L'\r')) : std::wstring();
+    if (first.size() > kFirstMax) first = first.substr(0, kFirstMax - 1) + L"…";
+    Peek(copied ? L"Text copied" : L"No text found", copied ? first : L"Nothing in it could be read as words", glyph::Copy, Model::kPgCapture);
 }
 
 void Drawer::OpenShot(const std::wstring& path) {

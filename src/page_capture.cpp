@@ -28,6 +28,7 @@ constexpr float kSegH = 26, kSegW = 230, kChipW = 150, kChipH = 26;
 constexpr size_t kRecentMax = 12, kArtCap = 32, kAppNameMax = 34;
 constexpr float kMenuW = 196, kMenuRow = 30, kMenuPad = 5; // a thumbnail's right-click menu // a long window title is cut to this
 constexpr float kChooseHead = 22, kChooseGap = 10, kKindGap = 12; // under the screenshots/recordings switch
+constexpr float kFoldW = 96; // the lately fold's button: its word and chevron
 constexpr UINT kThumbPx = 320;
 const int kDelays[] = {0, 3, 5, 10};
 const int kFpsChoices[] = {30, 60, 120, 144};
@@ -304,11 +305,22 @@ float Recent(PageCtx& p, const D2D1_RECT_F& r, bool draw, bool videos) { // the 
     Model& m = p.m;
     float y = r.top;
     const wchar_t* kinds[] = {L"Screenshots", L"Recordings"};
-    if (draw) {
-        int got = Segmented(ui, t, "cp.kind", Rect(r.left, y, kSegW, kSegH), kinds, 2, videos ? 1 : 0, true);
-        if (got >= 0) showVideos = got == 1;
+    bool open = m.capRecentOpen != 0;
+    if (draw) { // a fold: the page stays short until the pictures are wanted
+        D2D1_RECT_F head = Rect(r.left, y, kFoldW, kSegH);
+        Ui::Hit h = ui.Button(Ui::Id("cp.fold"), head);
+        ui.Name(open ? L"Hide what was caught lately" : L"Show what was caught lately");
+        if (h.hover) c.Fill(head, kSegH / 2, t.track);
+        c.TextSp(L"LATELY", Rect(head.left + 10, y + 6, kFoldW, 14), Weight::Medium, 10, h.hover ? t.text : t.textLow, 1.4f);
+        c.Icon(open ? glyph::Less : glyph::More, {head.right - 14, y + kSegH / 2}, 18, h.hover ? t.text : t.textDim);
+        if (h.clicked) m.SetPref(m.capRecentOpen, L"CapRecentOpen", open ? 0 : 1);
+        if (open) {
+            int got = Segmented(ui, t, "cp.kind", Rect(head.right + kChooseGap, y, kSegW, kSegH), kinds, 2, videos ? 1 : 0, true);
+            if (got >= 0) showVideos = got == 1;
+        }
     }
     y += kSegH + kKindGap;
+    if (!open) return kSegH + kKindGap;
     size_t count = (size_t)std::count_if(recent.begin(), recent.end(), [&](const Item& it) { return it.video == videos; });
     if (!count) {
         std::wstring none = videos ? L"No recordings yet. " + sys::keys::Name(m.capKeyRec) + L" starts one." : L"No screenshots yet. " + sys::keys::Name(m.capKeyShot) + L" takes one.";

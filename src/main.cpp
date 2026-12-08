@@ -403,6 +403,15 @@ void Restart(const std::wstring& exe) {
     PostQuitMessage(0);
 }
 
+void Relaunch() { // an update staged: the new copy starts, waits for us to go, then takes our place
+    if (app->restartPending && sys::StartUpdate()) {
+        if (app->mutex) ReleaseMutex(app->mutex), CloseHandle(app->mutex), app->mutex = nullptr;
+        PostQuitMessage(0);
+        return;
+    }
+    Restart(app->exePath);
+}
+
 LRESULT CALLBACK HostProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (app && msg == WM_SETTINGCHANGE && wp == 0 && lp && !wcsncmp(reinterpret_cast<const wchar_t*>(lp), L"ImmersiveColorSet", 18)) { // taskbar went light or dark
         NOTIFYICONDATAW nid = {sizeof(nid)};
@@ -437,7 +446,7 @@ LRESULT CALLBACK HostProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (app->ticks == 3) app->model->Prefetch(); // weather is ready before the panel first opens
             if (app->cfg.autoUpdate && app->model->autoUpdate && (app->ticks == 30 || app->ticks % 10800 == 0)) // 30s after launch, then every 3h
                 app->updater.Check(app->host, WM_APP_UPDATE);
-            if (app->restartPending && !app->drawer->Busy() && !app->drawer->UnderFullscreen()) Restart(app->exePath); // never yank the panel away mid-use, nor a game or a video out of fullscreen: a starting copy can take the focus
+            if (app->restartPending && !app->drawer->Busy() && !app->drawer->UnderFullscreen()) Relaunch(); // never yank the panel away mid-use, nor a game or a video out of fullscreen: a starting copy can take the focus
             app->drawer->OnSecond();
             if (faces::state::WaterDue() && !app->drawer->AskDrink()) faces::state::WaterLater(kDrinkRetrySec); // the panel's open or a game has the screen: soon, not a whole wait later
             SyncMix();
@@ -504,7 +513,7 @@ LRESULT CALLBACK HostProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case kSettings: app->drawer->ShowSettings(); break;
         case kConfig: ShellExecuteW(nullptr, L"open", L"notepad.exe", (L"\"" + app->cfgPath + L"\"").c_str(), nullptr, SW_SHOWNORMAL); break; // edit ini in notepad
         case kStartup: SetStartup(!StartupOn()); break;
-        case kRestart: Restart(app->exePath); break;
+        case kRestart: Relaunch(); break;
         case kUpdate: app->updater.Check(app->host, WM_APP_UPDATE, true); break; // the tray row shows the outcome
         case kExit: PostQuitMessage(0); break;
         case kWake: // started again by hand: show up, whatever sign-in left behind
@@ -651,6 +660,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2); // crisp on mixed dpi monitors
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL); // smoother animation under load
     const wchar_t* line = GetCommandLineW();
+    if (sys::ApplyUpdate(line)) return 0; // the staged update putting itself in place: it starts the real copy and leaves
     bool boot = wcsstr(line, kBootArg) != nullptr;
     if (wcsstr(line, kLogonArg) && !StartupOn()) { // the logon task, after task manager's switch went off: nothing to start, and no task next time
         sys::LogonTask(L"Astraeus", L"", L"", false);
@@ -670,6 +680,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     HANDLE mutex = CreateMutexW(nullptr, FALSE, L"Local\\Astraeus.Native");
     if (!mutex || WaitForSingleObject(mutex, boot ? 0 : 3000) == WAIT_TIMEOUT) { // wait for old instance on restart, else bail; the second of the logon task and the startup entry just leaves, at once
         if (HWND running = boot ? nullptr : FindWindowW(L"AstraeusHost", nullptr)) PostMessageW(running, WM_COMMAND, tray::kWake, 0); // opened by hand while it runs: that one shows itself
+        return 0;
+    }
+    if (sys::HandOffUpdate(line)) { // an update staged before the last session ended: it goes in now, then starts us again
+        ReleaseMutex(mutex);
+        CloseHandle(mutex);
         return 0;
     }
     if (FAILED(OleInitialize(nullptr))) return 1; // an sta for wic and the shell, plus ole for the shelf's drag and drop
@@ -710,7 +725,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     SyncLogon();
     if (boot) state.drawer->Greet(); // started with windows: the home page says hello until the mouse moves
     StartShortcut(); // after the boot copy is settled, so the shortcut points at it
-    bool updated = sys::FinishUpdate();
+    bool updated = sys::FinishUpdate(line);
     state.model->LoadNews(updated); // what's new: a card in the panel until it's put away
     if (updated) { // first run after a swap
         if (!state.model->quiet) state.drawer->SayUpdated(); // do not disturb: the tray still says so

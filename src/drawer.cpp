@@ -32,6 +32,11 @@ constexpr int kGreetTries = 20; // the gpu or the shell not ready yet: a few mor
 constexpr LONG kGreetSlack = 2; // pixels the cursor may drift (a touchpad's jitter) before it counts as moving
 constexpr UINT kTrimMs = 3000; // a resting pill this long after its last whole frame: hand back what startup and the drop left behind
 constexpr UINT kFollowMs = 120; // every screen mode, open: how often to look which screen the cursor is on
+constexpr UINT kDodgeMs = 4000; // a middle click or a flick: the pill aside at least this long
+constexpr UINT kDodgeHoldMs = 400; // alt held: aside while it's held, and a moment after
+constexpr UINT kDodgeTickMs = 150; // while aside: is the mouse still on its spot, is alt still down
+constexpr int kDodgeSlackPx = 24; // around its spot: the mouse still counts as there
+constexpr ULONGLONG kWheelRestMs = 350; // a pause this long and a sideways swipe starts over
 constexpr double kTypeHold = 0.4; // seconds after a key that frames stay at full rate: a word typed in a burst never waits on a slow frame
 constexpr int kDevTries = 30; // windows lets go of an old composition target a moment later: ~3 seconds of retries, 100 ms apart
 constexpr GUID kDisplayState = {0x6fe69556, 0x704a, 0x47a0, {0x8f, 0x24, 0xc2, 0x8d, 0x93, 0x6f, 0xda, 0x47}}; // GUID_CONSOLE_DISPLAY_STATE, without pulling in initguid
@@ -119,6 +124,7 @@ bool Drawer::Create(HINSTANCE instance) {
     if (!RegisterHotKey(hwnd, kBoardKey, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'D')) // a dashboard's screen back to the desktop and again; win+alt+d is windows' own date flyout
         Log(L"ctrl+alt+d is taken by another app: the dashboard's own button still switches it");
     RegisterHotKey(hwnd, kBoardFocusKey, MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, 'D'); // the keyboard into a dashboard; taken: it stays mouse only
+    if (!RegisterHotKey(hwnd, kPillKey, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'H')) Log(L"ctrl+alt+h is taken by another app: a middle click still puts the pill aside");
     WatchPower(); // plugged in, unplugged, running low: windows says so, nothing polls
     SyncHud();
     if (!screensNow) mon = sys::FindScreen(screenNow); // the picked screen, primary if none or unplugged
@@ -262,6 +268,15 @@ void Drawer::Resize(float hDip, bool topmost) {
                  SWP_NOACTIVATE | (topmost ? 0 : SWP_NOZORDER)); // only re-raise z-order when opening
     // a narrower window for the pill would move what's on screen when it grows into the panel: the pill would jump aside for a frame.
     // so the window keeps its width and a region makes everything beside the pill click-through; opening just lifts the region
+    if (dodging && !opened) { // stepped aside: nothing of it shows, and every click goes to what's under it
+        if (!rgnOn || !IsRectEmpty(&rgnRect)) {
+            HRGN rg = CreateRectRgn(0, 0, 0, 0);
+            if (rg && SetWindowRgn(hwnd, rg, TRUE)) rgnOn = true, rgnRect = {};
+            else if (rg) DeleteObject(rg);
+        }
+        pillRgn = false;
+        return;
+    }
     bool pill = (islandLook || alarmLook) && !opened && !idle;
     int inner = edgeNow == 2 ? w - live : 0; // side edges: the live part's inner side; the left edge's window is only that deep anyway
     RECT want = {inner, 0, edgeNow == 0 ? w : inner + live, h}; // the right edge's trim, when nothing narrower is wanted
@@ -309,8 +324,11 @@ bool Drawer::MouseIn() const {
 
 void Drawer::Open() {
     if (hidden || (overFull && !model.pillFullOpen)) return; // over a fullscreen app, the panel only if that's allowed
+    if (dodging) pillAway = false, EndDodge(); // asked for the panel: the pill is wanted back too
     if (!opened && !pageSet && (!model.rememberPage || !model.HasPage(page) || pageAuto) && page != model.OpenPage()) prevPage = page, page = model.OpenPage(), pageT = 1; // the page picked in settings, or one still shown, without a slide
     if (!opened && !pageSet) pageAuto = false; // back on the user's own page
+    if (!opened && !pageSet && afterGame && page != Model::kPgGames && model.HasPage(Model::kPgGames)) prevPage = page, page = Model::kPgGames, pageT = 1, pageAuto = true; // fresh out of a game: its summary, not whatever page was last about
+    afterGame = false;
     pageSet = false;
     if (model.Glassy() && spring.value < 1) SampleBehind(); // read the background before the panel covers it
     grow = grow || islandLook || alarmLook; // expanding out of the island/pill: width morphs as it drops
@@ -551,6 +569,43 @@ void Drawer::OnSecond() {
     Redraw();
 }
 
+void Drawer::Dodge(UINT ms) { // the pill steps out from under the mouse: a click lands on what it covered
+    if (opened || dragging || stage) return;
+    GetWindowRect(hwnd, &dodgeAt);
+    InflateRect(&dodgeAt, kDodgeSlackPx, kDodgeSlackPx);
+    dodgeUntil = GetTickCount64() + ms;
+    if (!dodging) {
+        dodging = true;
+        if (GetCapture() == hwnd) ReleaseCapture();
+        KillTimer(hwnd, kHoverTimer);
+        KillTimer(hwnd, kCloseTimer);
+        armed = false;
+        Resize(wantH, false); // the empty region
+    }
+    if (pillAway) KillTimer(hwnd, kDodgeTimer); // the shortcut brings it back, nothing else
+    else SetTimer(hwnd, kDodgeTimer, kDodgeTickMs, nullptr); // ticks only while it's aside
+}
+
+void Drawer::DodgeTick() {
+    if (!dodging || pillAway || scrollShot) return; // put away, or out of a scrolling capture's picture: it waits to be called back
+    POINT p;
+    GetCursorPos(&p);
+    bool held = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
+    if (held || GetTickCount64() < dodgeUntil || PtInRect(&dodgeAt, p)) { // still wanted out of the way
+        SetTimer(hwnd, kDodgeTimer, kDodgeTickMs, nullptr);
+        return;
+    }
+    EndDodge();
+}
+
+void Drawer::EndDodge() {
+    KillTimer(hwnd, kDodgeTimer);
+    if (!dodging) return;
+    dodging = false;
+    Resize(wantH, false); // its own region again
+    Redraw();
+}
+
 void Drawer::SetPage(int p) {
     pageAuto = false; // picked by hand, AutoPage marks its own after
     if (p == page || !model.HasPage(p)) return; // a page taken off the rail can't be gone to
@@ -637,6 +692,7 @@ void Drawer::ClipDone(bool saved, const std::wstring& text) {
 
 void Drawer::GameEvent(int event) {
     bool started = event == GameLog::kStarted;
+    if (!started && !opened) afterGame = true;
     const GameLog::Session& s = started ? model.games.Now() : model.games.Last();
     bool seen = false;
     if (started ? model.gamePill : model.gameSummary) seen = Peek(s.name, started ? L"Game detected" : L"Played " + GameLog::Span(s.secs), glyph::Pad, Model::kPgGames, s.cover, s.exe, true); // over a fullscreen app too: it's the game's own news
@@ -903,6 +959,10 @@ LRESULT Drawer::Handle(UINT msg, WPARAM wp, LPARAM lp) {
             if (nextHot != alarmHot) alarmHot = nextHot, Redraw();
             return 0;
         }
+        if (!opened && (island || peeking) && (GetAsyncKeyState(VK_MENU) & 0x8000)) { // alt held over the pill: it steps aside for a click on what it covers
+            Dodge(kDodgeHoldMs);
+            return 0;
+        }
         if (peeking) { // a notification pill: a click opens the panel, hovering only lights it
             TrackLeave();
             return 0;
@@ -950,6 +1010,10 @@ LRESULT Drawer::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         KillTimer(hwnd, wp); // all timers are one-shot
         if (wp == kCapTimer) { // the panel has gone, or a screenshot's delay ran out: the screens are caught now
             CapGrab();
+            return 0;
+        }
+        if (wp == kDodgeTimer) {
+            DodgeTick();
             return 0;
         }
         if (wp == kFollowTimer) { // open, every screen mode: the cursor crossed to another screen, the panel goes with it
@@ -1138,6 +1202,17 @@ LRESULT Drawer::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         D2D1_POINT_2F org = BodyOrg((std::clamp)(spring.value, 0.0f, Depth() + overshoot));
         bool rail = opened && Inside(RailBox(), {p.x - org.x, p.y - org.y}); // the rail as the frame draws it, any edge or layout
         if (msg == WM_MOUSEHWHEEL && opened && !rail) return 0; // a sideways swipe means pages only over the rail
+        if (msg == WM_MOUSEHWHEEL && !opened && (island || peeking)) { // flicked sideways: a notice is put away, the pill steps aside
+            ULONGLONG now = GetTickCount64();
+            if (now - wheelAt > kWheelRestMs) flick = 0; // a new swipe
+            wheelAt = now;
+            flick += notches;
+            if (std::fabs(flick) < 1) return 0; // a trackpad sends slivers
+            flick = 0;
+            if (peeking) Close();
+            else Dodge(kDodgeMs);
+            return 0;
+        }
         if (rail || (island && !opened)) {
             WheelPages(msg == WM_MOUSEHWHEEL ? notches : -notches); // wheel down or swipe right: the next page
             return 0;
@@ -1231,6 +1306,12 @@ LRESULT Drawer::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         ClipDone(wp == 1, text ? *text : std::wstring());
         return 0;
     }
+    case WM_APP_SHOTTEXT:
+        TextDone(reinterpret_cast<std::wstring*>(lp));
+        return 0;
+    case WM_APP_SCROLLSHOT:
+        ScrollDone((int)wp);
+        return 0;
     case WM_APP_STUDIOSAVED: { // the clip studio was left while it saved: its news comes here
         std::unique_ptr<std::wstring> text(reinterpret_cast<std::wstring*>(lp)); // ours to free
         std::wstring said = text ? *text : std::wstring();
@@ -1635,11 +1716,22 @@ LRESULT Drawer::Handle(UINT msg, WPARAM wp, LPARAM lp) {
             if (model.a11yKeys) BoardFocus();
             return 0;
         }
+        if ((int)wp == kPillKey) { // the pill away, or back
+            pillAway = !pillAway;
+            if (pillAway) Dodge(0);
+            else EndDodge();
+            return 0;
+        }
         if ((int)wp != kRailKeyPrev && (int)wp != kRailKeyNext) break;
         if (opened) SetPage(model.PageAt(model.SlotOf(page) + ((int)wp == kRailKeyNext ? 1 : -1)));
         Redraw();
         return 0;
     case WM_RBUTTONDOWN:
+        return 0;
+    case WM_MBUTTONDOWN:
+        if (!opened && (island || peeking)) Dodge(kDodgeMs); // a middle click: out of the way for a few seconds
+        return 0;
+    case WM_MBUTTONUP:
         return 0;
     case WM_RBUTTONUP:
         if (opened) { // right click only means something inside the open panel

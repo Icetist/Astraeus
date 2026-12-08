@@ -8,7 +8,9 @@
 #include <dxgi1_3.h>
 #include <wrl/client.h>
 
+#include <atomic>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -22,14 +24,16 @@ class ShotOverlay {
 public:
     enum Mode { kRegion, kWindow, kScreen, kModes };
     enum Use { kShot, kRecord }; // a picture, or where a recording goes
+    enum Act { kActCopy, kActSave, kActEdit, kActText, kActScroll, kActs, kActKeep = kActs }; // what a shot is wanted for; keep (a double click): copied and saved both, whatever the settings
     struct Pick {
         bool ok = false;
         int mode = kRegion;
         RECT rc{}; // on screen, in pixels
         HWND window = nullptr;
         HMONITOR mon = nullptr;
-        sys::grab::Picture pic; // a shot's picture; empty for a recording
-        bool edit = false; // the editor was asked for
+        sys::grab::Picture pic; // a shot's picture; empty for a recording or a scrolling capture
+        int act = kActCopy;
+        POINT point{}; // where the click was: a scrolling capture asks what scrolls right there
     };
 
     ShotOverlay(std::vector<sys::grab::Screen> screens, int use, int mode, bool cursorInShot);
@@ -63,6 +67,19 @@ private:
         RECT rc;
         std::wstring title;
     };
+    struct Scroller { // something in a window that scrolls up and down
+        HWND owner;
+        RECT rc;
+    };
+    struct Finder { // filled off the ui thread, window by window: a hung app never holds the overlay up
+        std::mutex mu;
+        std::vector<Scroller> found;
+        std::vector<HWND> searched; // windows whose look is finished
+    };
+    std::shared_ptr<Finder> finder;
+    bool scrollPick = false; // l: only what scrolls can be picked, for a scrolling capture
+    void FindScrollers();
+    bool ScrollHole(RECT& rc) const; // the innermost scrolling part under the mouse, in the window in front there
     static LRESULT CALLBACK Proc(HWND, UINT, WPARAM, LPARAM);
     LRESULT Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp);
     bool MakeDev();
@@ -74,7 +91,8 @@ private:
     void DrawActions(const Theme& t, const Pane& p);
     RECT Hole() const; // what's lit: the region, the window under the mouse, or the screen
     int PaneAt(POINT pt) const;
-    void Finish(bool take, bool edit);
+    void Finish(bool take, int act = kActCopy);
+    bool Ready() const { return mode != kRegion || have; } // something lit that can be taken
     void Nudge(int dx, int dy);
     bool Button(const D2D1_RECT_F& r, int id); // a hit area for this frame; true when it was clicked
     D2D1_POINT_2F Local(const Pane& p, POINT pt) const { return {(pt.x - p.rc.left) / p.scale, (pt.y - p.rc.top) / p.scale}; }

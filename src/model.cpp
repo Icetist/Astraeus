@@ -140,6 +140,7 @@ int HaloNum(HKEY key, const wchar_t* name, int fallback, int lo, int hi) { // ou
 }
 
 Model::Model(const Config& c) : cfg(c), portable(sys::IsPortable()), look(sys::ReadNum(kLookVal, 0)) {
+    const bool returning = sys::HasPrefs(); // before anything below is saved
     if (look < 0 || look >= kLooks) look = 0; // unknown value: back to dark
     glassBlur = (std::clamp)(sys::ReadNum(L"GlassBlur", 100), 0, 100);
     glassTint = (std::clamp)(sys::ReadNum(L"GlassTint", -1), -1, 0xFFFFFF);
@@ -224,6 +225,7 @@ Model::Model(const Config& c) : cfg(c), portable(sys::IsPortable()), look(sys::R
     capKeyShot = sys::ReadNum(L"CapKeyShot", capKeyShot) & 0xFFF;
     capKeyRec = sys::ReadNum(L"CapKeyRec", capKeyRec) & 0xFFF;
     capCopy = flag(L"CapCopy", 1), capSave = flag(L"CapSave", 1), capEdit = flag(L"CapEdit", 0), capCursor = flag(L"CapCursor", 0);
+    capRecentOpen = flag(L"CapRecentOpen", 0);
     capFormat = (std::clamp)(sys::ReadNum(L"CapFormat", 0), 0, 2);
     capQuality = (std::clamp)(sys::ReadNum(L"CapQuality", 92), 50, 100);
     capDelay = sys::ReadNum(L"CapDelay", 0);
@@ -345,7 +347,8 @@ Model::Model(const Config& c) : cfg(c), portable(sys::IsPortable()), look(sys::R
     shelfClearStart = flag(L"ShelfClearStart", 0);
     meetPill = flag(L"MeetPill", 1);
     inusePill = flag(L"InUsePill", 1);
-    downloadPill = flag(L"DownloadPill", 1);
+    downloadPill = flag(L"DownloadPill", returning ? 1 : 0); // off for a new install; whoever already had it keeps it
+    if (sys::ReadNum(L"DownloadPill", -1) < 0) sys::SaveFlag(L"DownloadPill", downloadPill != 0); // settled once: the next launch isn't a new install any more
     SyncShelf(); // before Start: a clear at launch needs to know
 }
 

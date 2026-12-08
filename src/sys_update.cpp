@@ -1,16 +1,19 @@
 #include "sys.h"
 
 #include <bcrypt.h>
+#include <shellapi.h>
 
 #include <algorithm>
 #include <cctype>
 #include <cwctype>
 #include <cstring>
 #include <thread>
+#include <vector>
 
 #include "version.h"
 
 #pragma comment(lib, "bcrypt.lib")
+#pragma comment(lib, "version.lib")
 
 namespace sys {
 namespace {
@@ -30,6 +33,16 @@ constexpr wchar_t kKey[] = L"Software\\Astraeus";
 constexpr wchar_t kDoneVal[] = L"UpdatedTo"; // last tag we installed, stops retry loops
 constexpr int kTries = 4; // network blips are common right after wake/boot
 constexpr DWORD kRetryMs = 30000;
+constexpr wchar_t kStage[] = L"\\Astraeus.update.exe"; // the new version waits here under a plain exe name: the running copy is never renamed, which security tools read as a program hiding itself
+constexpr wchar_t kPart[] = L".part"; // written here first, so a cut-off write never looks ready
+constexpr wchar_t kOld[] = L"\\Astraeus.old"; // what updates before this one left behind
+constexpr wchar_t kApplyArg[] = L"--apply "; // the staged copy, told which process to wait out
+constexpr wchar_t kUpdatedArg[] = L"--updated"; // started by the staged copy once it took the exe's place
+constexpr wchar_t kKeptArg[] = L"--kept"; // ...or once it couldn't: the old exe carries on, the stage goes
+constexpr wchar_t kBootArg[] = L"--boot"; // passed along, so a start at sign-in still greets
+constexpr DWORD kExitWaitMs = 20000; // the old copy closing its windows and devices
+constexpr int kCopyTries = 25; // an exe can stay locked a moment after its process ends
+constexpr DWORD kCopyGapMs = 200;
 
 std::string JsonStr(const std::string& s, size_t key) { // string value after "key":
     size_t colon = s.find(':', key);
@@ -39,17 +52,32 @@ std::string JsonStr(const std::string& s, size_t key) { // string value after "k
     return e == std::string::npos ? std::string() : s.substr(q + 1, e - q - 1);
 }
 
-bool Newer(const std::string& tag) { // "v2.3.1" vs compiled-in version
+bool Above(const int v[3]) { // major.minor.patch vs compiled-in version
+    const int cur[3] = {APP_VER_MAJOR, APP_VER_MINOR, APP_VER_PATCH};
+    for (int k = 0; k < 3; ++k)
+        if (v[k] != cur[k]) return v[k] > cur[k];
+    return false;
+}
+
+bool Newer(const std::string& tag) { // "v2.3.1"
     int v[3] = {};
     int i = 0;
     for (char ch : tag) {
         if (std::isdigit(static_cast<unsigned char>(ch))) v[i] = v[i] * 10 + (ch - '0');
         else if (ch == '.' && ++i == 3) break; // ignore anything past patch
     }
-    const int cur[3] = {APP_VER_MAJOR, APP_VER_MINOR, APP_VER_PATCH};
-    for (int k = 0; k < 3; ++k)
-        if (v[k] != cur[k]) return v[k] > cur[k];
-    return false;
+    return Above(v);
+}
+
+bool NewerFile(const std::wstring& path) { // an exe's version resource
+    DWORD zero = 0, n = GetFileVersionInfoSizeW(path.c_str(), &zero);
+    if (!n) return false;
+    std::vector<BYTE> buf(n);
+    VS_FIXEDFILEINFO* fi = nullptr;
+    UINT len = 0;
+    if (!GetFileVersionInfoW(path.c_str(), 0, n, buf.data()) || !VerQueryValueW(buf.data(), L"\\", reinterpret_cast<void**>(&fi), &len) || !fi) return false;
+    const int v[3] = {HIWORD(fi->dwFileVersionMS), LOWORD(fi->dwFileVersionMS), HIWORD(fi->dwFileVersionLS)};
+    return Above(v);
 }
 
 std::wstring Widen(const std::string& s) { return std::wstring(s.begin(), s.end()); } // tags and urls are ascii
@@ -115,28 +143,22 @@ std::wstring SelfDir(std::wstring* exe = nullptr) {
     return path.substr(0, path.find_last_of(L'\\'));
 }
 
-bool Swap(const std::string& data) { // write new exe beside us, rename ourselves aside, move new in
-    std::wstring exe, dir = SelfDir(&exe);
-    std::wstring neu = dir + L"\\Astraeus.new", old = dir + L"\\Astraeus.old";
-    HANDLE f = CreateFileW(neu.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+bool Stage(const std::string& data) { // the new exe goes beside us; nothing running is touched
+    const std::wstring stage = SelfDir() + kStage, part = stage + kPart;
+    HANDLE f = CreateFileW(part.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (f == INVALID_HANDLE_VALUE) return false; // read-only folder, e.g. program files without admin
     DWORD put = 0;
     bool ok = WriteFile(f, data.data(), (DWORD)data.size(), &put, nullptr) && put == data.size() && FlushFileBuffers(f);
     CloseHandle(f);
-    if (!ok) {
-        DeleteFileW(neu.c_str());
-        return false;
-    }
-    DeleteFileW(old.c_str()); // leftover from a previous update
-    if (!MoveFileExW(exe.c_str(), old.c_str(), MOVEFILE_REPLACE_EXISTING)) { // a running exe can be renamed, not overwritten
-        DeleteFileW(neu.c_str());
-        return false;
-    }
-    if (!MoveFileExW(neu.c_str(), exe.c_str(), MOVEFILE_REPLACE_EXISTING)) {
-        MoveFileExW(old.c_str(), exe.c_str(), 0); // roll back so we still have an exe
+    if (!ok || !MoveFileExW(part.c_str(), stage.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        DeleteFileW(part.c_str());
         return false;
     }
     return true;
+}
+
+bool Launch(const std::wstring& exe, const std::wstring& args) {
+    return (INT_PTR)ShellExecuteW(nullptr, L"open", exe.c_str(), args.c_str(), nullptr, SW_SHOWNORMAL) > 32; // HINSTANCE is really an error code
 }
 
 constexpr wchar_t kUninstall[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall";
@@ -245,8 +267,8 @@ struct Updater::Impl {
             OutputDebugStringW(L"[sys] update rejected: sha-256 mismatch\n");
             return Updater::kUnverified;
         }
-        MarkDone(Widen(t)); // once only, even if the swap fails
-        if (!Swap(exe)) return Updater::kFailed;
+        MarkDone(Widen(t)); // once only, even if staging fails
+        if (!Stage(exe)) return Updater::kFailed;
         SyncWinget(Widen(t), want);
         return Updater::kInstalled;
     }
@@ -279,11 +301,58 @@ void Updater::Check(HWND notify, UINT msg, bool manual) {
 
 std::wstring Updater::Applied() const { return impl ? impl->tag : L""; }
 
-bool FinishUpdate() { // run at launch: remove the renamed old exe, true if we were just updated
-    std::wstring old = SelfDir() + L"\\Astraeus.old";
-    if (GetFileAttributesW(old.c_str()) == INVALID_FILE_ATTRIBUTES) return false;
-    for (int i = 0; i < 10 && !DeleteFileW(old.c_str()); ++i) ::Sleep(200); // old process may still be exiting
+bool StartUpdate(bool boot) { // the staged copy starts and waits for us to quit before taking our place
+    std::wstring args = kApplyArg + std::to_wstring(GetCurrentProcessId());
+    if (boot) args += std::wstring(L" ") + kBootArg;
+    return Launch(SelfDir() + kStage, args);
+}
+
+bool ApplyUpdate(const wchar_t* line) {
+    const wchar_t* at = wcsstr(line, kApplyArg);
+    if (!at) return false;
+    std::wstring self, dir = SelfDir(&self);
+    if (_wcsicmp(self.c_str(), (dir + kStage).c_str()) != 0) return true; // only the staged copy does this; anything else asked to just leaves
+    std::wstring target = dir + L"\\Astraeus.exe";
+    if (HANDLE old = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, wcstoul(at + wcslen(kApplyArg), nullptr, 10))) {
+        wchar_t path[MAX_PATH];
+        DWORD size = MAX_PATH;
+        if (QueryFullProcessImageNameW(old, 0, path, &size)) {
+            std::wstring p = path;
+            if (_wcsicmp(p.substr(0, p.find_last_of(L'\\')).c_str(), dir.c_str()) == 0) target = p; // whatever the old copy is called, but only ever in our own folder: the id may already be someone else's
+        }
+        WaitForSingleObject(old, kExitWaitMs);
+        CloseHandle(old);
+    }
+    bool ok = false;
+    for (int i = 0; i < kCopyTries && !(ok = CopyFileW(self.c_str(), target.c_str(), FALSE) != FALSE); ++i) ::Sleep(kCopyGapMs);
+    std::wstring args = ok ? kUpdatedArg : kKeptArg;
+    if (wcsstr(line, kBootArg)) args += std::wstring(L" ") + kBootArg;
+    Launch(target, args);
     return true;
+}
+
+bool HandOffUpdate(const wchar_t* line) { // staged by a session that ended before its restart
+    if (wcsstr(line, kUpdatedArg) || wcsstr(line, kKeptArg)) return false; // just came from it
+    const std::wstring stage = SelfDir() + kStage;
+    if (GetFileAttributesW(stage.c_str()) == INVALID_FILE_ATTRIBUTES) return false;
+    if (!NewerFile(stage)) { // already this new or newer, e.g. winget got there first
+        DeleteFileW(stage.c_str());
+        return false;
+    }
+    return StartUpdate(wcsstr(line, kBootArg) != nullptr);
+}
+
+bool FinishUpdate(const wchar_t* line) { // run at launch: remove what an update left, true if we were just updated
+    const std::wstring dir = SelfDir(), stage = dir + kStage, old = dir + kOld;
+    bool updated = wcsstr(line, kUpdatedArg) != nullptr;
+    if (updated || wcsstr(line, kKeptArg))
+        for (int i = 0; i < kCopyTries && !DeleteFileW(stage.c_str()) && GetLastError() != ERROR_FILE_NOT_FOUND; ++i) ::Sleep(kCopyGapMs); // the staged copy may still be exiting
+    DeleteFileW((stage + kPart).c_str()); // a write cut off midway
+    if (GetFileAttributesW(old.c_str()) != INVALID_FILE_ATTRIBUTES) { // the way updates went before
+        for (int i = 0; i < 10 && !DeleteFileW(old.c_str()); ++i) ::Sleep(200); // old process may still be exiting
+        updated = true;
+    }
+    return updated;
 }
 
 }

@@ -71,6 +71,8 @@ enum : UINT { // posted to ui thread by services/worker
     WM_APP_FILEJOB, // the shelf's copy, move, zip or convert moved on, or finished
     WM_APP_CAPKEY, // a capture key: wparam 0 the screenshot's, 1 the recording's, sys::keys::kPicked with lparam the combo picked
     WM_APP_STUDIOSAVED, // a clip studio save finished after the studio was left: wparam 1 saved, 0 not; lparam a new std::wstring* with what to say
+    WM_APP_SHOTTEXT, // a screenshot's words were read: lparam a new std::wstring*, empty when there were none
+    WM_APP_SCROLLSHOT, // a scrolling capture finished: wparam 1 the screen could be read
 };
 
 class Hist { // fixed-size rolling graph history
@@ -469,6 +471,7 @@ public:
     int capKeyWhich = 0; // the page waits for a key: 1 the screenshot's, 2 the recording's
     bool capChoosing = false; // the first-run card's "my own keys": picked before the page opens
     int capCopy = 1, capSave = 1, capEdit = 0, capCursor = 0, capFormat = 0, capQuality = 92;
+    int capRecentOpen = 0; // the capture page's list of what was caught lately: folded away until asked for
     int recCodec = 0, recRate = 1, recMbps = 16, recQuality = 70, recFps = 60, recHeight = 0, recKeySecs = 2, recFrag = 0, recSound = 1, recMic = 0, recCursor = 1, recClicks = 0;
     enum CapAsk { kCapNone, kCapShot, kCapRecord, kCapStop };
     int capAsk = kCapNone; // what the page asks the drawer to start after the frame
