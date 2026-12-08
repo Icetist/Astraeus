@@ -641,17 +641,24 @@ Series FetchMetric(const std::wstring& pair) { // a live price, btc-usd by defau
 }
 
 Series FetchRates(const std::wstring& from, const std::wstring& to) {
-    Series out;
-    Resp r = Http(L"https://open.er-api.com/v6/latest/" + Esc(from));
-    if (r.status != 200) return Fail(Why(r.status));
-    J doc;
-    if (!ParseBody(r.body, doc)) return Fail(kUnreadable);
-    const J* rate = At(doc, ("rates." + Narrow(to)).c_str());
-    if (!rate) return Fail(L"No such currency");
-    out.value = Num(rate);
-    out.text = from + L" → " + to;
-    out.ok = true;
-    return out;
+    // open.er-api.com first; the second answers in the same shape (ecb currencies only) and is asked only when the first fails
+    static const wchar_t* const kSources[] = {L"https://open.er-api.com/v6/latest/", L"https://allratestoday.com/api/open/latest/"};
+    std::wstring why; // the first source's reason, shown if neither answers
+    for (const wchar_t* source : kSources) {
+        Resp r = Http(source + Esc(from));
+        J doc;
+        bool read = r.status == 200 && ParseBody(r.body, doc);
+        const J* rate = read ? At(doc, ("rates." + Narrow(to)).c_str()) : nullptr;
+        if (rate) {
+            Series out;
+            out.value = Num(rate);
+            out.text = from + L" → " + to;
+            out.ok = true;
+            return out;
+        }
+        if (why.empty()) why = r.status != 200 ? Why(r.status) : read ? L"No such currency" : kUnreadable;
+    }
+    return Fail(why);
 }
 
 Series FetchSky(const std::wstring& place) { // sunrise, sunset, wind and rain, for the place the forecast already uses
