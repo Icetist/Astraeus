@@ -1,21 +1,21 @@
-## Astraeus 2.9.4: The Make It Yours Update
+## Astraeus 2.9.5: The Long Shot Update
 
 Hey everyone!
 
-This one lets you set up the home page the way you like it. Swap the cards on the right for the ones you actually use, put Sleep or Lock one click away, and the mic button now mutes the mic your calls actually use. Enjoy!
+This one brings scrolling screenshots: catch a whole web page, PDF or chat in one long picture. The Web Search widget also lets you pick your own search engine now. Enjoy!
 
 ### New Content
 
-**Home**
-- Added editing the home page. Right-click anything on Home that doesn't have its own menu, and an editor opens over your wallpaper with the right side's spots on top and every card you can add below.
-- Click a spot, then pick a card for it. Drag one spot onto another to swap them, or press the **x** to empty one. Every spot keeps its shape, so the page always lines up.
-- Added **Lock**, **Sleep**, **Sign out**, **Restart** and **Shut down** as home cards. Sign out, Restart and Shut down ask for a second click, so a stray one can't end your session.
-- Added every Tools tile as a home card too, like **Do not disturb**, **Night light**, **Screenshot** or **Airplane**.
-- **Undo**, **Redo** and **Reset** work in the editor, just like the other editors.
+**Screenshots**
+- Added **Scrolling capture**. While picking a screenshot, press **L** or the scroll button, and only the parts that scroll light up. Click one and Astraeus goes through it from top to bottom and stitches one long picture, ready to copy, save or edit.
+- Bars that stay put, like a site's header or a viewer's toolbar, show up once instead of over and over.
+- Pages that load more as you read them keep going until there's nothing left.
+- When it's done, the page goes back to where you were reading.
+- Press **Esc** or move the mouse away to stop early and keep what was caught so far.
 
-### Bug Fixes
-- Fixed the mic button not muting the mic that calls use. If Windows has a separate mic set for calls, like a headset, both are muted together now, and the button shows **Muted** only when they really are.
-- Fixed the mic button doing nothing when the mic had changed or been muted somewhere else since the panel was last opened.
+**Widgets**
+- Added a choice of search engine to **Web Search**: DuckDuckGo, Google, Bing, Brave, Startpage, Ecosia or Kagi. Open the widget to pick one.
+- Added **Your own** search engine: type any web address with **%s** where your words go.
 
 > [!NOTE]
 > The executable is not code-signed yet, so Windows SmartScreen may show an "unknown publisher" warning the first time. Click **More info → Run anyway**.
