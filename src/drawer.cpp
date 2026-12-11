@@ -148,7 +148,7 @@ bool Drawer::Create(HINSTANCE instance) {
         desk->onStudioDone = [this] { // back to the panel it was opened from
             SyncHide();
             if (deskOn) OnDeskTimer();
-            int back = model.studioKind == Model::kStudioTiles ? Model::kPgTools : model.studioKind == Model::kStudioWidgets ? Model::kPgWidgets : page; // the rail's was opened over any page
+            int back = model.studioKind == Model::kStudioTiles ? Model::kPgTools : model.studioKind == Model::kStudioWidgets ? Model::kPgWidgets : model.studioKind == Model::kStudioHome ? Model::kPgHome : page; // the rail's was opened over any page
             if (page != back) prevPage = page, page = back, pageT = 1;
             pageSet = true;
             Open();

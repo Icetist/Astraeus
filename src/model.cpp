@@ -81,6 +81,7 @@ constexpr int kMaxDockReach = 400; // pixels: past this the value is junk, not a
 constexpr float kQuietFloor = 0.02f; // below this it's silence, not quiet music: nothing is blown up from it
 constexpr float kForget = 0.996f; // per read, a few seconds to let go of a loud moment
 constexpr float kFullHead = 0.85f; // the loudest peak lands just under full, so the gain slider still has room
+constexpr wchar_t kHomeVal[] = L"HomeLayout"; // the home page's right side: id.size, in order
 constexpr wchar_t kPagesVal[] = L"PageOrder", kTilesVal[] = L"ToolTiles"; // saved by name: a new page or tile later never shifts the old ones
 std::vector<std::wstring> SplitLines(const std::wstring& s) {
     std::vector<std::wstring> out;
@@ -173,6 +174,16 @@ Model::Model(const Config& c) : cfg(c), portable(sys::IsPortable()), look(sys::R
     if (pages.empty()) pages = DefaultPages();
     std::wstring tl = sys::ReadText(kTilesVal);
     tiles = tl.empty() ? DefaultTiles() : ParseList(tl, kTileKeys, kToolTiles);
+    std::wstring hm = sys::ReadText(kHomeVal);
+    std::vector<HomeCard> saved;
+    for (size_t at = 0; at < hm.size();) { // a card per spot, id.size; -1 an empty spot
+        size_t end = hm.find(L',', at);
+        if (end == std::wstring::npos) end = hm.size();
+        saved.push_back({_wtoi(hm.substr(at, end - at).c_str()), kHsSmall});
+        at = end + 1;
+    }
+    if (saved.size() == kHomeSlots) SetHome(saved, false); // anything else was saved before the spots were fixed
+    else home = DefaultHome();
     stageHide = flag(L"StageHide", 1);
     stageLyrBtn = flag(L"StageLyricsButton", 1);
     stageEditBtn = flag(L"StageEditButton", 1);
@@ -736,8 +747,10 @@ void Model::SetMic(float v) {
 }
 
 void Model::ToggleMic() {
-    micMuted = !micMuted;
-    mic.SetMuted(micMuted);
+    mic.Refresh(); // the default mic may have changed, or been muted elsewhere, since the panel last looked
+    if (!mic.Ready()) return void(micMuted = false);
+    mic.SetMuted(!mic.Muted());
+    micMuted = mic.Muted(); // what windows now says, not what was asked: a refused mute shows as live
 }
 
 void Model::SetBright(float v) {
@@ -803,6 +816,88 @@ std::vector<int> Model::DefaultTiles() { return {kTlSnip, kTlColor, kTlAwake, kT
 void Model::SetTiles(const std::vector<int>& order) {
     tiles = order;
     sys::SaveText(kTilesVal, JoinList(tiles, kTileKeys));
+}
+
+std::vector<Model::HomeCard> Model::DefaultHome() { // the right side as it always was: the calendar, the four switches, the three graphs
+    return {{kHmWeather, kHsLarge}, {kHmWifi, kHsSmall}, {kHmBt, kHsSmall}, {kHmPower, kHsSmall}, {kHmMic, kHsSmall}, {kHmCpu, kHsTall}, {kHmMem, kHsTall}, {kHmDown, kHsTall}};
+}
+
+void Model::SetHome(const std::vector<HomeCard>& cards, bool save) {
+    home.assign(kHomeSlots, HomeCard{-1, kHsSmall});
+    for (size_t i = 0; i < kHomeSlots; ++i) { // each spot its own shape; a card in one spot only, whatever an edit handed over
+        int id = i < cards.size() ? cards[i].id : -1;
+        bool dup = std::any_of(home.begin(), home.begin() + (ptrdiff_t)i, [&](const HomeCard& h) { return h.id == id; });
+        home[i] = {HomeSizes(id) && !dup ? id : -1, kSlotShape[i]};
+    }
+    if (!save) return;
+    std::wstring s;
+    for (const HomeCard& c : home) s += (s.empty() ? L"" : L",") + std::to_wstring(c.id) + L"." + std::to_wstring(c.size);
+    sys::SaveText(kHomeVal, s);
+}
+
+int Model::HomeSizes(int id) { // every card takes every shape: one dropped on another takes that one's place as it is
+    constexpr int kAll = (1 << kHomeSizes) - 1;
+    bool known = (id >= 0 && id < kToolTiles) || (id >= kHmCpu && id <= kHmDown) || (id >= kHmLock && id <= kHmShutdown) || (id >= kHmWeather && id <= kHmMic);
+    return known ? kAll : 0;
+}
+
+int Model::HomeSize0(int id) { return id == kHmWeather ? kHsLarge : id == kHmCpu || id == kHmMem || id == kHmDown ? kHsTall : kHsSmall; }
+
+const wchar_t* Model::HomeName(int id) const {
+    switch (id) {
+    case kHmCpu: return L"CPU";
+    case kHmMem: return L"Memory";
+    case kHmDown: return L"Download";
+    case kHmLock: return L"Lock";
+    case kHmSleep: return L"Sleep";
+    case kHmSignOut: return L"Sign out";
+    case kHmRestart: return L"Restart";
+    case kHmShutdown: return L"Shut down";
+    case kHmWeather: return L"Weather and calendar";
+    case kHmWifi: return L"Wi-Fi";
+    case kHmBt: return L"Bluetooth";
+    case kHmPower: return portable ? L"Battery" : L"Sound output";
+    case kHmMic: return L"Microphone";
+    default: return TileName(id);
+    }
+}
+
+const wchar_t* Model::HomeAbout(int id) const {
+    switch (id) {
+    case kHmCpu: return L"How busy the processor is";
+    case kHmMem: return L"How much memory is in use";
+    case kHmDown: return L"How fast things come in";
+    case kHmLock: return L"Lock this PC";
+    case kHmSleep: return L"Put this PC to sleep";
+    case kHmSignOut: return L"Click twice to sign out";
+    case kHmRestart: return L"Click twice to restart";
+    case kHmShutdown: return L"Click twice to shut down";
+    case kHmWeather: return L"The weather and time; opens the calendar";
+    case kHmWifi: return L"Turn Wi-Fi on or off";
+    case kHmBt: return L"Turn Bluetooth on or off";
+    case kHmPower: return portable ? L"Charge and power mode" : L"Switch speakers or headphones";
+    case kHmMic: return L"Mute or unmute the microphone";
+    default: return TileAbout(id);
+    }
+}
+
+int Model::HomeGlyph(int id) const {
+    switch (id) {
+    case kHmCpu: return glyph::Cpu;
+    case kHmMem: return glyph::Ram;
+    case kHmDown: return glyph::Network;
+    case kHmLock: return glyph::Lock;
+    case kHmSleep: return glyph::Sleep;
+    case kHmSignOut: return glyph::SignOut;
+    case kHmRestart: return glyph::Restart;
+    case kHmShutdown: return glyph::Power;
+    case kHmWeather: return glyph::Calendar;
+    case kHmWifi: return glyph::Wifi;
+    case kHmBt: return glyph::Bluetooth;
+    case kHmPower: return portable ? glyph::Battery : glyph::Speaker;
+    case kHmMic: return glyph::Mic;
+    default: return TileGlyph(id);
+    }
 }
 
 const wchar_t* Model::PageName(int id) {

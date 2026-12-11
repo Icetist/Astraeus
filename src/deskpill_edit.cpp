@@ -193,6 +193,7 @@ void DeskPill::DrawStudio(const Theme& t) {
     PageCtx pc{ui, model, t, t, nullptr, nullptr, 1.0f, Rect(0, rise, MW, bottom)};
     if (model.studioKind == Model::kStudioTiles) DrawTileStudio(pc);
     else if (model.studioKind == Model::kStudioPages) DrawPageStudio(pc);
+    else if (model.studioKind == Model::kStudioHome) DrawHomeStudio(pc);
     else DrawWidgetStudio(pc);
     if (fading) ctx->PopLayer();
     if (editing && pc.wantClose) Finish();

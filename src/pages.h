@@ -79,6 +79,8 @@ ID2D1Bitmap* GameArt(Canvas& c, const std::wstring& cover, const std::wstring& e
 void DrawWidgetStudio(PageCtx& p); // arranging and adding to it, over the wallpaper; area: the screen. wantClose when it's done
 void DrawTileStudio(PageCtx& p); // the same for the tools page's tiles
 void DrawPageStudio(PageCtx& p); // and for the pages on the rail
+void DrawHomeStudio(PageCtx& p); // and for the home page's right side: its cards, power and any tools tile
+void Tile(PageCtx& p, int id, const D2D1_RECT_F& r); // one of the tools page's quick tiles (page_more.cpp)
 void ForgetShelfArt(); // the device is going: drop the shelf's preview bitmaps
 void ShelfClosed(); // the panel went up: the shelf's menus and open card go with it
 void ShelfToast(const wchar_t* text); // a word at the bottom of the shelf page, on its next frame

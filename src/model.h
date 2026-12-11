@@ -546,6 +546,25 @@ public:
     static const wchar_t* TileName(int id);
     static const wchar_t* TileAbout(int id);
     static int TileGlyph(int id);
+    enum HomeItem { kHmCpu = 100, kHmMem, kHmDown, kHmLock = 110, kHmSleep, kHmSignOut, kHmRestart, kHmShutdown, kHmWeather = 120, kHmWifi, kHmBt, kHmPower, kHmMic }; // the home page's right side; under 100, a tools tile by its number. saved as numbers: new ones take new numbers
+    enum HomeSize { kHsSmall, kHsWide, kHsTall, kHsLarge, kHomeSizes }; // in grid cells: 1x1, 2x1, 1x2, 2x2
+    struct HomeCard {
+        int id = 0, size = kHsSmall;
+        bool operator==(const HomeCard&) const = default;
+    };
+    static constexpr size_t kHomeSlots = 8; // the right side's spots: fixed, as the page always had them; only what's in them changes
+    static constexpr int kSlotShape[kHomeSlots] = {kHsLarge, kHsSmall, kHsSmall, kHsSmall, kHsSmall, kHsTall, kHsTall, kHsTall}; // the calendar's, the four switches', the three graphs'
+    std::vector<HomeCard> home; // a card per spot, id -1 where it's empty
+    bool HomeHere(int id) const { return id < 0 ? false : id < kToolTiles ? TileHere(id) : true; }
+    void SetHome(const std::vector<HomeCard>& cards, bool save = true); // spot by spot; shapes are the spots' own
+    static std::vector<HomeCard> DefaultHome();
+    const wchar_t* HomeName(int id) const;
+    const wchar_t* HomeAbout(int id) const;
+    int HomeGlyph(int id) const;
+    static int HomeSizes(int id); // the sizes it can take, a bit each
+    static int HomeSize0(int id); // the one it comes in
+    float homeAreaW = 0, homeAreaH = 0; // where they sit on the page: their editor's board is that size
+    bool homeTall = false; // the panel's a sidebar: one column under the player, two cells across
     int stageHide = 1; // the fullscreen player's controls fade while the mouse rests (on by default)
     int stageThump = 1; // the fullscreen cover thumps with the beat
     int stageVinyl = 0; // the fullscreen player as a record on a turntable
@@ -600,7 +619,7 @@ public:
     int deskFillApps = 0; // its body while an app is under it
     int deskLenApps = 560, deskGapApps = 10, deskFloatApps = 1, deskThickApps = 30; // not on desktop it can be its own length, stuck or floating, thickness
     int deskPreview = -1; // its editor is showing this one's theme: 0 desktop, 1 not on desktop; -1 not open
-    enum StudioAsk { kStudioNone, kStudioWidgets, kStudioTiles, kStudioPages };
+    enum StudioAsk { kStudioNone, kStudioWidgets, kStudioTiles, kStudioPages, kStudioHome };
     int studioAsk = kStudioNone; // an editor over the wallpaper, asked for: it opens after the frame
     int tourNext = 1; // the tour plays when the panel first opens after a launch; everyone gets it once
     bool tourAsk = false; // settings asked for it: it starts after the frame

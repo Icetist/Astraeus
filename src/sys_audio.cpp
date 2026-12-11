@@ -5,6 +5,7 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <cwchar>
 
 using Microsoft::WRL::ComPtr;
 
@@ -14,6 +15,7 @@ struct AudioDev::Impl {
     EDataFlow flow = eRender; // speakers or mic
     ComPtr<IMMDeviceEnumerator> devEnum; // created once, reused across refreshes
     ComPtr<IAudioEndpointVolume> vol; // null until Refresh succeeds
+    ComPtr<IAudioEndpointVolume> talk; // a mic's communications default when it's another device: what calls and chat apps listen to
 };
 
 AudioDev::AudioDev(int flow) { // int keeps mmdeviceapi out of the header
@@ -44,6 +46,7 @@ AudioDev AudioDev::Micro() {
 bool AudioDev::Refresh() { // rebind to current default device
     if (!impl) return false;
     impl->vol.Reset(); // drop old endpoint, default may have changed
+    impl->talk.Reset();
     if (!impl->devEnum) {
         HRESULT hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_INPROC_SERVER,
                                       IID_PPV_ARGS(&impl->devEnum));
@@ -61,6 +64,15 @@ bool AudioDev::Refresh() { // rebind to current default device
         impl->vol.Reset(); // Activate may leave junk on failure
         OutputDebugStringW(L"[sys] IAudioEndpointVolume activation failed\n");
         return false;
+    }
+    ComPtr<IMMDevice> calls;
+    if (impl->flow == eCapture && SUCCEEDED(impl->devEnum->GetDefaultAudioEndpoint(eCapture, eCommunications, &calls)) && calls) { // a headset set for calls only: muting just the other mic left it live
+        LPWSTR a = nullptr, b = nullptr;
+        if (SUCCEEDED(device->GetId(&a)) && SUCCEEDED(calls->GetId(&b)) && wcscmp(a, b) != 0 &&
+            FAILED(calls->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_INPROC_SERVER, nullptr, reinterpret_cast<void**>(impl->talk.GetAddressOf()))))
+            impl->talk.Reset();
+        CoTaskMemFree(a);
+        CoTaskMemFree(b);
     }
     return true;
 }
@@ -90,6 +102,8 @@ bool AudioDev::Muted() const {
     if (!Ready()) return false;
     BOOL m = FALSE;
     if (FAILED(impl->vol->GetMute(&m))) return false;
+    BOOL t = TRUE;
+    if (impl->talk && SUCCEEDED(impl->talk->GetMute(&t)) && !t) return false; // muted only when both are: a live call mic counts as live
     return m != FALSE; // win32 BOOL -> bool
 }
 
@@ -98,6 +112,7 @@ void AudioDev::SetMuted(bool muted) {
     if (FAILED(impl->vol->SetMute(muted ? TRUE : FALSE, nullptr))) {
         OutputDebugStringW(L"[sys] SetMute failed\n");
     }
+    if (impl->talk) impl->talk->SetMute(muted ? TRUE : FALSE, nullptr); // the call mic goes with it
 }
 
 }
