@@ -21,10 +21,11 @@ namespace sys::scroll {
 
 namespace {
 
-constexpr DWORD kGoneMs = 300; // the overlay just closed: the screen shows what's under it again by now
-constexpr DWORD kTickMs = 50; // while the page moves: looked at this often until it holds still
+constexpr DWORD kGoneMs = 200; // the overlay just closed: the screen shows what's under it again by now
+constexpr DWORD kTickMs = 30; // while the page moves: looked at this often until it holds still
 constexpr ULONGLONG kSettleMaxMs = 2500; // smooth scrolling, or a page still loading: this long at most
-constexpr ULONGLONG kStartMaxMs = 900; // a step that hasn't moved anything by now didn't move it
+constexpr ULONGLONG kStartMaxMs = 600; // a step that hasn't moved anything by now didn't move it
+constexpr DWORD kGrowMs = 700; // at the end: a page that loads more as it's read has grown by now
 constexpr DWORD kParkMs = 40; // the mouse just moved there: the app under it has noticed before the wheel turns
 constexpr size_t kNoisePx = 400; // fewer pixels than this changed: a caret or a spinner, the page held still
 constexpr int kMaxSteps = 400;
@@ -39,10 +40,10 @@ constexpr float kHintSlack = 0.15f; // the shift the tree's numbers foretell is 
 constexpr LONG kMinScrollW = 48; // a moved box narrower than this was a caret or a spinner, not the page
 constexpr float kProbes[][2] = {{0.5f, 0.5f}, {0.25f, 0.5f}, {0.75f, 0.5f}, {0.5f, 0.75f}, {0.5f, 0.3f}}; // where the wheel is tried, as shares of the area, after where it was picked
 constexpr UINT kEdgeSkip = 4, kScrollbarSkip = 24, kNarrow = 96; // columns left out of a row's fingerprint; an area narrower than kNarrow keeps them all
-constexpr LONG kHandSlack = 8; // the mouse this far from where it was: someone took it back
+constexpr LONG kHandSlack = 48; // the mouse this far from where it was: someone took it back, not a nudge
 constexpr int kFirstNotches = 2, kMaxNotches = 15;
 constexpr float kTurnShare = 0.55f; // a wheel turn aims to move the page this much of its view: plenty left to match
-constexpr double kStepShare = 0.6; // an asked-for step: this much of the view, the rest overlaps
+constexpr double kStepShare = 0.8; // an asked-for step: this much of the view, the rest overlaps
 constexpr double kEndPct = 99.95; // scrolled this far: the end
 constexpr int kAncestors = 40; // the tree climbed this high at most from the picked point to what scrolls
 constexpr uint64_t kFnvBasis = 1469598103934665603ull, kFnvPrime = 1099511628211ull;
@@ -274,6 +275,7 @@ struct Stitch { // the long picture, view by view
     int Add(const std::vector<uint8_t>& b, int hint) { // rows added: 0 nothing moved, -1 it couldn't be placed
         Rows rb = Fingerprint(b, w, h);
         Fit fit = Match(ra, rb, (int)h, top, bottom, hint);
+        if (fit.dy < 0 && hint > 0 && hint < (int)h - fit.top - fit.bottom - kMinOverlap) fit.dy = hint; // the views won't line up (something on the page changed): where the page says it went
         if (fit.dy <= 0) return fit.dy;
         if (top < 0) { // the bars are known now: the footer leaves the picture and comes back once, at the end
             top = fit.top, bottom = fit.bottom;
@@ -321,6 +323,23 @@ std::vector<uint8_t> Cut(const std::vector<uint8_t>& px, UINT w, const RECT& c) 
 }
 
 bool Esc() { return (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0; }
+
+void Note(const wchar_t* why, int steps, size_t rows) { // one line in the app's log: why a capture ended where it did
+    wchar_t exe[MAX_PATH] = {};
+    DWORD n = GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    std::wstring path(exe, n);
+    path = path.substr(0, path.find_last_of(L'\\') + 1) + L"astraeus.log";
+    wchar_t line[256];
+    swprintf_s(line, L"scrolling capture: %s, %d steps, %zu rows\r\n", why, steps, rows);
+    int len = WideCharToMultiByte(CP_UTF8, 0, line, -1, nullptr, 0, nullptr, nullptr);
+    std::string utf8((size_t)(std::max)(len - 1, 0), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, line, -1, utf8.data(), len, nullptr, nullptr);
+    HANDLE f = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return;
+    DWORD wrote = 0;
+    WriteFile(f, utf8.data(), (DWORD)utf8.size(), &wrote, nullptr);
+    CloseHandle(f);
+}
 
 bool Moves(POINT hand) { // the mouse was taken back: what's caught is kept
     POINT now;
@@ -382,31 +401,73 @@ int Capture::Go() {
         if (!s.Open(mon, box)) return kNoScreen;
         std::vector<uint8_t> view, next;
         if (!s.Grab(view)) return kNoScreen;
-        if (page.Where() > 0 && page.To(0) && !Settled(s, next, &view)) return kNoScreen; // from its top
+        double home = page.Where(); // where it was read up to: put back there once it's caught
+        struct Back {
+            Page& page;
+            double at;
+            ~Back() {
+                if (at >= 0) page.To(at);
+            }
+        } back{page, home};
+        if (home > 0 && page.To(0) && !Settled(s, next, &view)) return kNoScreen; // from its top
         if (!next.empty()) view.swap(next);
         st.Begin(view, s.w, s.h);
         int still = 0;
-        for (int step = 0; step < kMaxSteps && !stop && !Esc() && !Moves(was); ++step) {
+        const wchar_t* why = L"took every step it could";
+        for (int step = 0; step < kMaxSteps; ++step) {
+            if (stop || Esc()) {
+                why = L"stopped with esc";
+                break;
+            }
+            if (Moves(was)) {
+                why = L"stopped: the mouse moved";
+                break;
+            }
             double p = page.Where(), v = page.View();
-            if (p < 0 || p >= kEndPct || v <= 0 || v >= 100) break;
-            if (!page.To(p + kStepShare * 100.0 * v / (100.0 - v)) && !page.Next()) break;
+            if (p >= kEndPct) { // the end, unless the page loads more as it's read
+                Sleep(kGrowMs);
+                p = page.Where(), v = page.View();
+                if (p >= kEndPct) {
+                    why = L"reached the end";
+                    break;
+                }
+            }
+            if (p < 0 || v <= 0 || v >= 100) {
+                why = L"the page stopped saying where it is";
+                break;
+            }
+            if (!page.To(p + kStepShare * 100.0 * v / (100.0 - v)) && !page.Next()) {
+                why = L"the page wouldn't move";
+                break;
+            }
             if (!Settled(s, next, &view)) return kNoScreen;
             double q = page.Where();
             int hint = q > p ? (int)std::lround((q - p) / 100.0 * s.h * (100.0 / v - 1.0)) : 0; // the page's length from how much of it shows
             int got = st.Add(next, hint);
             view.swap(next);
             if (got < 0) {
-                end = kLost;
+                end = kLost, why = L"the views didn't line up";
                 break;
             }
             if (got == 0) {
-                if (q <= p || ++still >= kStillSteps) break; // it can go no further
+                if (q <= p) {
+                    why = L"the page went no further";
+                    break;
+                }
+                if (++still >= kStillSteps) {
+                    why = L"the page said it moved but nothing changed";
+                    break;
+                }
                 continue;
             }
             still = 0;
             steps = steps + 1;
-            if (st.full) break;
+            if (st.full) {
+                why = L"reached the size limit";
+                break;
+            }
         }
+        Note(why, steps.load(), st.out.size() / (st.row ? st.row : 1));
         if (steps.load() > 0) return keep();
     }
 
@@ -448,10 +509,12 @@ int Capture::Go() {
     std::vector<uint8_t> view = Cut(b, whole.w, box), next;
     st.Begin(Cut(a, whole.w, box), w, h);
     int still = 0, notches = kFirstNotches, got = st.Add(view, 0); // the first turn already happened: it's the first step
+    int turned = kFirstNotches; // every notch down, to turn back up once it's caught
     for (int step = 0; step < kMaxSteps && !stop; ++step) {
         if (step > 0) {
             if (Esc() || Moves(home)) break;
             Wheel(-notches);
+            turned += notches;
             if (!Settled(s, next, &view)) break;
             got = st.Add(next, 0);
             view.swap(next);
@@ -470,6 +533,8 @@ int Capture::Go() {
         float perNotch = (float)got / notches;
         notches = (std::clamp)((int)((h - st.top - st.bottom) * kTurnShare / (std::max)(perNotch, 1.0f)), 1, kMaxNotches);
     }
+    SetCursorPos(home.x, home.y); // over the page again, so the way back turns it
+    for (int left = turned; left > 0; left -= kMaxNotches) Wheel((std::min)(left, kMaxNotches)); // back up to where it was read
     SetCursorPos(was.x, was.y); // the mouse back where it was
     return steps.load() > 0 ? keep() : end;
 }

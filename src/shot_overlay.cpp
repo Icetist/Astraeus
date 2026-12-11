@@ -34,7 +34,7 @@ constexpr float kSizeH = 26, kSizePad = 10, kSizeGap = 8;
 constexpr int kMinRegion = 4; // a drag smaller than this was a click
 constexpr float kStroke = 1.7f;
 constexpr int kPaneIds = 1000; // a button's id carries its screen: the same button on two screens is two buttons
-constexpr bool kScrollReady = false; // the scrolling capture, held back until it's proven: no button, no key, no search
+constexpr bool kScrollReady = true; // the scrolling capture: its button, l, and the search for what scrolls
 constexpr size_t kScrollWindows = 12; // the windows in front searched for what scrolls; the rest are hidden behind them
 constexpr LONG kMinScrollPx = 64; // smaller than this either way: a dropdown or a spinner, not a page
 constexpr UINT kFoundMsg = WM_APP + 1; // a window's search finished: drawn again, so it lights up under a mouse that stands still

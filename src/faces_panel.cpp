@@ -74,6 +74,7 @@ const Setup kSetups[] = {
     {"clock.world", nullptr, {{"zones", L"Cities", false, L"London,New York,Tokyo"}}, L"Up to three of the world's big cities"},
     {"clock.worldone", nullptr, {{"zone.one", L"City", false, L"Tokyo"}}, L"One of the world's big cities"},
     {"time.timer", nullptr, {{"timer.min", L"Minutes", false, L"5"}}, nullptr},
+    {"files.websearch", nullptr, {{"search.url", L"Your own search address", false, L"https://example.com/search?q=%s"}}, L"%s is where your words go; a web address only"},
     {"list.water", nullptr, {{"water.goal", L"Glasses a day", false, L"8"}, {"water.ml", L"Glass size, ml", false, L"250"}, {"water.hours", L"Remind me over, hours", false, L"Off"}},
      L"Reminders start with your PC and stop once the goal is met"},
 };
@@ -685,6 +686,29 @@ void Games(Ui& ui, const Theme& t, const D2D1_RECT_F& r, float& y, const Host& h
     y = bottom;
 }
 
+struct Engine {
+    const wchar_t* name;
+    const wchar_t* url; // %s: the words
+};
+constexpr Engine kEngines[] = {{L"DuckDuckGo", L"https://duckduckgo.com/?q=%s"}, {L"Google", L"https://www.google.com/search?q=%s"},
+                               {L"Bing", L"https://www.bing.com/search?q=%s"}, {L"Brave", L"https://search.brave.com/search?q=%s"},
+                               {L"Startpage", L"https://www.startpage.com/do/search?q=%s"}, {L"Ecosia", L"https://www.ecosia.org/search?q=%s"},
+                               {L"Kagi", L"https://kagi.com/search?q=%s"}};
+constexpr int kEngineOwn = (int)std::size(kEngines); // the last choice: the address typed below them
+constexpr int kEngineCols = 4, kEngineRows = (kEngineOwn + 1 + kEngineCols - 1) / kEngineCols;
+constexpr float kEngineH = 26, kEngineGap = 6;
+
+std::wstring OwnSearch() { // the address typed in, when it's a web one with a place for the words: anything else would be opened as a program
+    std::wstring u = feeds::Setting("search.url");
+    bool web = u.rfind(L"https://", 0) == 0 || u.rfind(L"http://", 0) == 0;
+    return web && u.find(L"%s") != std::wstring::npos ? u : L"";
+}
+
+int EngineNow() {
+    if (!OwnSearch().empty()) return kEngineOwn;
+    return (std::clamp)(_wtoi(feeds::Setting("search.engine").c_str()), 0, kEngineOwn - 1);
+}
+
 float DetailH(int kind) {
     auto n = [](size_t c) { return (float)(std::max)((size_t)1, (std::min)(c, (size_t)kMaxRows)) * kRow; };
     std::string key = Info(kind).key;
@@ -700,7 +724,8 @@ float DetailH(int kind) {
     if (key == "list.habits") return n(state::Habits().size() + 1) + 8;
     if (key == "list.water") return 44;
     if (key == "sys.bright") return 40;
-    if (key == "files.commands" || key == "files.websearch") return kRow + 8;
+    if (key == "files.commands") return kRow + 8;
+    if (key == "files.websearch") return kRow + 8 + kEngineRows * (kEngineH + kEngineGap) + 4; // the field, then the engines
     if (key == "web.gmail") return n(feeds::Get("gmail").rows.size());
     if (key == "sys.drives" || key == "files.recent" || key == "files.shots" || key == "files.downloads" || key == "files.documents" || key == "files.wallpaper") return n(rows.size());
     return 0;
@@ -717,7 +742,9 @@ void SearchOrOpen(const std::wstring& what) {
         if (isalnum(c)) q += (wchar_t)c;
         else swprintf_s(b, L"%%%02X", c), q += b;
     }
-    Open(L"https://duckduckgo.com/?q=" + q);
+    std::wstring url = EngineNow() == kEngineOwn ? OwnSearch() : kEngines[EngineNow()].url;
+    size_t at = url.find(L"%s");
+    Open(url.substr(0, at) + q + url.substr(at + 2));
 }
 
 }
@@ -981,6 +1008,21 @@ void Panel(Ui& ui, const Theme& t, int kind, const D2D1_RECT_F& r, const Host& h
         typedRow(L"A program, a folder or a link, then Enter");
     } else if (key == "files.websearch") {
         typedRow(L"Search the web, or a folder path, then Enter");
+        int now = EngineNow();
+        float cw = (Width(r) - (kEngineCols - 1) * kEngineGap) / kEngineCols;
+        for (int i = 0; i <= kEngineOwn; ++i) { // where it searches: a click picks one; your own goes to the address field under them
+            D2D1_RECT_F chip = Rect(r.left + (i % kEngineCols) * (cw + kEngineGap), y + (i / kEngineCols) * (kEngineH + kEngineGap), cw, kEngineH);
+            if (!w::Chip(ui, t, Ui::Id("fc.engine", i), chip, i == kEngineOwn ? L"Your own" : kEngines[i].name, now == i)) continue;
+            if (i == kEngineOwn) {
+                Save(SetupFor(key.c_str()));
+                editing = 0;
+                typed = feeds::Setting("search.url");
+            } else {
+                feeds::SetSetting("search.engine", std::to_wstring(i));
+                feeds::SetSetting("search.url", L""); // a picked one wins over a typed one
+            }
+        }
+        y += kEngineRows * (kEngineH + kEngineGap) + 4;
     } else if (key == "web.gmail") {
         feeds::Series s = feeds::Get("gmail");
         for (size_t i = 0; i < s.rows.size() && i < (size_t)kMaxRows; ++i, y += kRow) c.Text(s.rows[i], Rect(r.left, y, Width(r), kRow), Weight::Regular, 12, t.text);
