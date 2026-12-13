@@ -457,7 +457,10 @@ public:
     int clipKeyPause = 0, clipKeyLong = 0; // none until one is picked
     int clipAfter = 0;
     int ClipKeep() const { return (clipKeyLong & 0xFF) ? (std::max)(clipSecs, kLongSecs) : clipSecs; } // what's kept: the long clip's two minutes only once its key is set
-    int clipKeyWhich = 0; // the page waits for a key: 1 save, 2 pause
+    int clipKeyWhich = 0; // a page waits for a key: 1 save, 2 pause, 3 long clip, 4 the pill away
+    static constexpr int kAwayPick = 4;
+    int awayKey = 0x300 | 'H'; // ctrl + alt + h: the pill away and back, a stage-prefs combo; 0 none
+    bool awayKeyClash = false; // another app holds it
     std::unordered_set<std::wstring> clipsOff; // game ids never recorded
     void ClipOff(const std::wstring& id, bool off);
     std::wstring clipRenaming; // the clip whose new name is being typed

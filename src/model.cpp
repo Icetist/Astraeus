@@ -223,6 +223,7 @@ Model::Model(const Config& c) : cfg(c), portable(sys::IsPortable()), look(sys::R
     clipKey = sys::ReadNum(L"ClipKey", clipKey) & 0x7FF;
     clipKeyPause = sys::ReadNum(L"ClipKeyPause", 0) & 0x7FF;
     clipKeyLong = sys::ReadNum(L"ClipKeyLong", 0) & 0x7FF;
+    awayKey = sys::ReadNum(L"PillAwayKey", awayKey) & 0x7FF;
     clipAfter = sys::ReadNum(L"ClipAfter", 0);
     if (std::find(std::begin(kClipAfters), std::end(kClipAfters), clipAfter) == std::end(kClipAfters)) clipAfter = 0;
     clipFps = sys::ReadNum(L"ClipFps", 60);

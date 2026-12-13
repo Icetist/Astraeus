@@ -31,7 +31,7 @@ const Card kCards[] = { // in the order the page shows them
     {L"Volume and brightness", L"Replace Windows volume popup|Volume keys|Brightness|Volume pill|HUD", true},
     {L"Backup", L"Export|Import|Reset to defaults|Hold to reset every setting|Restore", true},
     {L"Display", L"Size|Scale|Zoom|Bigger|Smaller|Text size", true},
-    {L"Opening", L"Open only with the shortcut|Win+Alt+A|Hover|Shortcut", true},
+    {L"Opening", L"Open only with the shortcut|Win+Alt+A|Hover|Shortcut|Put the pill away|Ctrl+Alt+H|Hide the pill|Click through|Alt|Middle click|Flick|Dodge", true},
     {L"Over apps", L"Open with the shortcut only over apps|Hover delay over apps|Maximized", true},
     {L"Fullscreen", L"Show the wrong lyrics button|Show the edit button|Pencil|Fullscreen player", true},
     {L"Shelf", L"Catch everything you copy|Clipboard history|Keep after restart, encrypted|Clear unpinned at each start|Copy|Paste", true},

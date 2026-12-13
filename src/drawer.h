@@ -120,7 +120,7 @@ private:
     bool BoardOn(HMONITOR m) const; // a dashboard has that screen now
     static constexpr int kBoardKey = 0x52A3; // ctrl+alt+d: the screen under the mouse between its dashboard and the desktop
     static constexpr int kBoardFocusKey = 0x52A4; // ctrl+alt+shift+d: the keyboard into its dashboard
-    static constexpr int kPillKey = 0x52A5; // ctrl+alt+h: the pill out of sight until pressed again
+    static constexpr int kPillKey = 0x52A5; // ctrl+alt+h unless changed in settings: the pill out of sight until pressed again
     void BoardKey();
     int layNow = Model::kLayHorizontal; // the layout the window is built for
     bool pinNow = false, floatNow = false; // and the options
@@ -181,7 +181,11 @@ private:
     ULONGLONG dodgeUntil = 0; // aside at least this long
     RECT dodgeAt{}; // the spot it covered, screen pixels: it comes back once the mouse has left it
     float flick = 0; // a sideways swipe on the pill, gathered until it's a real one
-    void Dodge(UINT ms);
+    void Dodge(UINT ms, HWND from = nullptr); // from: the long pill that was asked, its spot is the one to leave
+    void AsideDesks(bool on);
+    void HoldAwayKey(); // registers the put-away shortcut picked in settings
+    static bool AwayKeyOk(int combo);
+    void DodgeFrom(bool held, HWND from); // a long pill asked: alt held, or a middle click or a flick
     void DodgeTick();
     void EndDodge();
     bool pageAuto = false; // astraeus went to this page itself (a notice, the bubble, a drop, the greeting, the tour): never the one remembered

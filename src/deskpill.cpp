@@ -74,6 +74,7 @@ constexpr float kBarW = 3.5f, kBarStep = 6, kBarLow = 3, kBarRise = 11; // the v
 constexpr int kBarCount = 4;
 constexpr UINT kBarsSync = 4; // vsyncs per frame while only they move: about 15 a second at 60 Hz, as the small pill's
 constexpr UINT_PTR kLyricTimer = 1, kTrimTimer = 2;
+constexpr ULONGLONG kFlickRestMs = 350; // a pause this long and a sideways swipe starts over, as the island's
 constexpr UINT kTrimMs = 3000; // resting this long: what showing up and the editor left behind goes back, as the small pill's
 constexpr double kLyricSoon = 1.2; // a line due sooner than the next second's look is waited for on its own
 constexpr UINT kLyricLateMs = 20; // just past the line's start, so it's there when looked
@@ -195,6 +196,22 @@ LRESULT DeskPill::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         input.wheel += GET_WHEEL_DELTA_WPARAM(wp) / (float)WHEEL_DELTA;
         Poke();
         return 0;
+    case WM_MOUSEHWHEEL: { // flicked sideways: it steps aside, as the island does
+        if (editing || leaving || !onDodge) return 0;
+        ULONGLONG now = GetTickCount64();
+        if (now - flickAt > kFlickRestMs) flick = 0; // a new swipe
+        flickAt = now;
+        flick += GET_WHEEL_DELTA_WPARAM(wp) / (float)WHEEL_DELTA;
+        if (std::fabs(flick) < 1) return 0; // a trackpad sends slivers
+        flick = 0;
+        onDodge(false);
+        return 0;
+    }
+    case WM_MBUTTONDOWN:
+        if (!editing && !leaving && onDodge) onDodge(false); // a middle click: out of the way for a few seconds
+        return 0;
+    case WM_MBUTTONUP:
+        return 0;
     case WM_CHAR:
         if (studio && model.faceSearch) {
             wchar_t ch = (wchar_t)wp;
@@ -210,6 +227,10 @@ LRESULT DeskPill::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         SetCursor(LoadCursorW(nullptr, cursor));
         return TRUE;
     case WM_MOUSEMOVE: {
+        if (!editing && !leaving && onDodge && (GetAsyncKeyState(VK_MENU) & 0x8000)) { // alt held over it: it lets the click through
+            onDodge(true);
+            return 0;
+        }
         input.mouse = {GET_X_LPARAM(lp) / scale + view.x, GET_Y_LPARAM(lp) / scale + view.y};
         if (!tracking) {
             TRACKMOUSEEVENT tm = {sizeof(tm), TME_LEAVE, hwnd, 0};
@@ -405,6 +426,22 @@ D2D1_RECT_F DeskPill::Box(const Pose& p, float pad) const {
     }
     r.left = (std::max)(r.left, 0.0f), r.top = (std::max)(r.top, 0.0f), r.right = (std::min)(r.right, MW), r.bottom = (std::min)(r.bottom, MH);
     return r;
+}
+
+void DeskPill::Aside(bool on) {
+    if (on == aside || !hwnd) return;
+    aside = on;
+    if (on) {
+        if (GetCapture() == hwnd) ReleaseCapture();
+        input.down = false;
+        tracking = hot = false;
+        input.mouse = {-1e6f, -1e6f};
+        HRGN rg = CreateRectRgn(0, 0, 0, 0);
+        if (rg && !SetWindowRgn(hwnd, rg, TRUE)) DeleteObject(rg); // the system owns rg once it's set
+    } else {
+        SetWindowRgn(hwnd, nullptr, TRUE);
+    }
+    Poke();
 }
 
 bool DeskPill::MouseOn() const {

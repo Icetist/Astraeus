@@ -1,21 +1,23 @@
-## Astraeus 2.9.5: The Long Shot Update
+## Astraeus 2.9.6: The Out of the Way Update
 
 Hey everyone!
 
-This one brings scrolling screenshots: catch a whole web page, PDF or chat in one long picture. The Web Search widget also lets you pick your own search engine now. Enjoy!
+This one makes the pill easier to get past, whichever pill you use, and lets you pick the shortcut that puts it away. Long screenshots also stop repeating buttons that float over a page. Enjoy!
 
 ### New Content
 
-**Screenshots**
-- Added **Scrolling capture**. While picking a screenshot, press **L** or the scroll button, and only the parts that scroll light up. Click one and Astraeus goes through it from top to bottom and stitches one long picture, ready to copy, save or edit.
-- Bars that stay put, like a site's header or a viewer's toolbar, show up once instead of over and over.
-- Pages that load more as you read them keep going until there's nothing left.
-- When it's done, the page goes back to where you were reading.
-- Press **Esc** or move the mouse away to stop early and keep what was caught so far.
+**The pill**
+- Added a **Put the pill away** shortcut you can change: Settings → Advanced → **Opening**. Click the key and press a new one. It's still **Ctrl+Alt+H** until you do.
 
-**Widgets**
-- Added a choice of search engine to **Web Search**: DuckDuckGo, Google, Bing, Brave, Startpage, Ecosia or Kagi. Open the widget to pick one.
-- Added **Your own** search engine: type any web address with **%s** where your words go.
+### Quality of Life
+
+- The **Opening** card now says how to get past the pill: hold **Alt** over it to click through, or middle-click or flick it sideways to move it aside.
+- Searching settings for "hide", "click through" or "middle click" finds that card.
+
+### Bug Fixes
+
+- Fixed holding **Alt**, **middle-clicking**, **flicking sideways** and the put-away shortcut doing nothing on the **long pill**, on the desktop and over maximized apps.
+- Fixed **Scrolling capture** repeating buttons that float over a page, like a chat or "back to top" button, all the way down the long picture. They now show up once.
 
 > [!NOTE]
 > The executable is not code-signed yet, so Windows SmartScreen may show an "unknown publisher" warning the first time. Click **More info → Run anyway**.

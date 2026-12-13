@@ -282,6 +282,8 @@ void FullBtns(PageCtx& p, const D2D1_RECT_F& r, bool live) { // the two faint ma
     if (SwitchRow(ui, t, "set.stage.editbtn", Rect(in.left, in.top + kRowH, Width(in), kRowH), L"Show the edit button", m.stageEditBtn != 0, live)) Flip(m, m.stageEditBtn, L"StageEditButton");
 }
 
+constexpr float kAwayChipW = 128; // the put-away key's capture chip, as wide as a fullscreen key's
+
 void Opening(PageCtx& p, const D2D1_RECT_F& r, bool live) { // the closed island: only the shortcut opens it, wherever it is
     Ui& ui = p.ui;
     Canvas& c = ui.C();
@@ -289,6 +291,24 @@ void Opening(PageCtx& p, const D2D1_RECT_F& r, bool live) { // the closed island
     Model& m = p.m;
     D2D1_RECT_F in = Box(c, t, r, L"Opening");
     if (SwitchRow(ui, t, "set.keyonly", Rect(in.left, in.top, Width(in), kRowH), L"Open only with the shortcut", m.keyOnly != 0, live)) Flip(m, m.keyOnly, L"KeyOnly");
+    D2D1_RECT_F row = Rect(in.left, in.top + kRowH, Width(in), kRowH); // the shortcut that puts the pill away: click, then press it
+    c.Text(L"Put the pill away", {row.left, row.top, row.right - kAwayChipW - 8, row.bottom}, Weight::Regular, 11.5f, t.text);
+    D2D1_RECT_F chip = {row.right - kAwayChipW, row.top + 1, row.right, row.bottom - 1};
+    bool waiting = m.clipKeyWhich == Model::kAwayPick;
+    std::wstring shown = waiting ? L"Press a key" : (m.awayKey & 0xFF) ? StagePrefs::Name((UINT)m.awayKey) : L"None";
+    if (w::Chip(ui, t, Ui::Id("set.awaykey"), chip, shown, waiting) && live) m.clipKeyWhich = waiting ? 0 : Model::kAwayPick, StagePrefs::Get().capture = 0;
+    if (live) ui.Name(L"Put the pill away shortcut", shown);
+    if (waiting && ui.In().pressed && !Inside(chip, ui.In().mouse)) m.clipKeyWhich = 0; // clicked away: the key stays as it was
+    float y = row.bottom + 4;
+    if (waiting) {
+        Note(c, t, in, y, L"Ctrl or Alt with a key, or an F key");
+        Note(c, t, in, y + kNoteH, L"Esc keeps it, Backspace: none");
+    } else if (m.awayKeyClash) {
+        c.Text(L"Another app holds that shortcut: pick another", Rect(in.left, y, Width(in), 16), Weight::Light, 10.5f, kDanger);
+    } else { // the rest is mouse only: said once here, nowhere else would anyone find it
+        Note(c, t, in, y, L"Hold Alt over the pill to click through it");
+        Note(c, t, in, y + kNoteH, L"Middle-click or flick it sideways to move it aside");
+    }
 }
 
 void OverFullscreen(PageCtx& p, const D2D1_RECT_F& r, bool live) { // the pill over games and videos: off, it goes away for them

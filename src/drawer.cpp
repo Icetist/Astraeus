@@ -124,7 +124,7 @@ bool Drawer::Create(HINSTANCE instance) {
     if (!RegisterHotKey(hwnd, kBoardKey, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'D')) // a dashboard's screen back to the desktop and again; win+alt+d is windows' own date flyout
         Log(L"ctrl+alt+d is taken by another app: the dashboard's own button still switches it");
     RegisterHotKey(hwnd, kBoardFocusKey, MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, 'D'); // the keyboard into a dashboard; taken: it stays mouse only
-    if (!RegisterHotKey(hwnd, kPillKey, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'H')) Log(L"ctrl+alt+h is taken by another app: a middle click still puts the pill aside");
+    HoldAwayKey();
     WatchPower(); // plugged in, unplugged, running low: windows says so, nothing polls
     SyncHud();
     if (!screensNow) mon = sys::FindScreen(screenNow); // the picked screen, primary if none or unplugged
@@ -139,6 +139,7 @@ bool Drawer::Create(HINSTANCE instance) {
         desk->onOpen = [this] { Open(); };
         desk->onDrag = [this] { DropEnter(); }; // a file dragged over it: down onto the shelf
         desk->onEdit = [this] { DeskEdit(); };
+        desk->onDodge = [this](bool held) { DodgeFrom(held, desk->Window()); };
         desk->onDone = [this] {
             SyncHide();
             if (deskOn != model.WatchesDesk()) WatchDesk();
@@ -569,9 +570,9 @@ void Drawer::OnSecond() {
     Redraw();
 }
 
-void Drawer::Dodge(UINT ms) { // the pill steps out from under the mouse: a click lands on what it covered
+void Drawer::Dodge(UINT ms, HWND from) { // the pill steps out from under the mouse: a click lands on what it covered
     if (opened || dragging || stage) return;
-    GetWindowRect(hwnd, &dodgeAt);
+    GetWindowRect(from ? from : hwnd, &dodgeAt);
     InflateRect(&dodgeAt, kDodgeSlackPx, kDodgeSlackPx);
     dodgeUntil = GetTickCount64() + ms;
     if (!dodging) {
@@ -581,6 +582,7 @@ void Drawer::Dodge(UINT ms) { // the pill steps out from under the mouse: a clic
         KillTimer(hwnd, kCloseTimer);
         armed = false;
         Resize(wantH, false); // the empty region
+        AsideDesks(true); // the long pill too, on the desktop or over a maximized app
     }
     if (pillAway) KillTimer(hwnd, kDodgeTimer); // the shortcut brings it back, nothing else
     else SetTimer(hwnd, kDodgeTimer, kDodgeTickMs, nullptr); // ticks only while it's aside
@@ -603,7 +605,34 @@ void Drawer::EndDodge() {
     if (!dodging) return;
     dodging = false;
     Resize(wantH, false); // its own region again
+    AsideDesks(false);
     Redraw();
+}
+
+void Drawer::HoldAwayKey() { // the shortcut that puts the pill away, as picked in settings
+    UnregisterHotKey(hwnd, kPillKey);
+    model.awayKeyClash = false;
+    int combo = model.awayKey;
+    if (!(combo & 0xFF)) return; // none
+    UINT mods = MOD_NOREPEAT | (combo & 0x100 ? MOD_CONTROL : 0) | (combo & 0x200 ? MOD_ALT : 0) | (combo & 0x400 ? MOD_SHIFT : 0);
+    if (RegisterHotKey(hwnd, kPillKey, mods, combo & 0xFF)) return;
+    model.awayKeyClash = true; // settings says so
+    Log(L"the put-away shortcut is taken by another app: a middle click still puts the pill aside");
+}
+
+bool Drawer::AwayKeyOk(int combo) { // held everywhere, so never a key that's typed: ctrl or alt with it, or an f key
+    UINT vk = combo & 0xFF;
+    return (combo & 0x300) || (vk >= VK_F1 && vk <= VK_F24);
+}
+
+void Drawer::DodgeFrom(bool held, HWND from) {
+    Dodge(held ? kDodgeHoldMs : kDodgeMs, from);
+}
+
+void Drawer::AsideDesks(bool on) {
+    if (desk) desk->Aside(on);
+    for (auto& p : extraDesks)
+        if (p) p->Aside(on);
 }
 
 void Drawer::SetPage(int p) {
@@ -1593,6 +1622,15 @@ LRESULT Drawer::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         if (!StagePrefs::Get().capture && !model.clipKeyWhich) break;
         [[fallthrough]];
     case WM_KEYDOWN:
+        if (model.clipKeyWhich == Model::kAwayPick) { // settings waits for the put-away key: esc keeps the old one, backspace clears it
+            if (wp == VK_SHIFT || wp == VK_CONTROL || wp == VK_MENU || wp == VK_LWIN || wp == VK_RWIN) return 0;
+            int combo = wp == VK_BACK ? 0 : (int)StagePrefs::Combo((UINT)wp);
+            if (wp != VK_ESCAPE && combo && !AwayKeyOk(combo)) return 0; // a key that's typed: it waits for a better one, the note says why
+            if (wp != VK_ESCAPE) model.SetPref(model.awayKey, L"PillAwayKey", combo), HoldAwayKey();
+            model.clipKeyWhich = 0;
+            Redraw();
+            return 0;
+        }
         if (model.clipKeyWhich) { // the games page waits for a clip key: any key, alone or with modifiers; esc keeps the old one, backspace clears pause's
             if (wp == VK_SHIFT || wp == VK_CONTROL || wp == VK_MENU || wp == VK_LWIN || wp == VK_RWIN) return 0;
             int combo = wp == VK_BACK && model.clipKeyWhich >= 2 ? 0 : (int)StagePrefs::Combo((UINT)wp);
@@ -1717,6 +1755,11 @@ LRESULT Drawer::Handle(UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         if ((int)wp == kPillKey) { // the pill away, or back
+            if (model.clipKeyWhich == Model::kAwayPick) { // the same key pressed while picking: it stays
+                model.clipKeyWhich = 0;
+                Redraw();
+                return 0;
+            }
             pillAway = !pillAway;
             if (pillAway) Dodge(0);
             else EndDodge();

@@ -309,7 +309,10 @@ void Drawer::SyncDeskPills() {
             p->onDrag = [this] { DropEnter(); }; // a file dragged over it: down onto the shelf
             p->onEdit = [this] { DeskEdit(Model::kEditFromLong); };
             p->onLook = [this] { SyncThemeNow(); };
+            DeskPill* raw = p.get();
+            p->onDodge = [this, raw](bool held) { DodgeFrom(held, raw->Window()); };
             p->Measure(m);
+            p->Aside(dodging); // made while the others are aside: it starts aside too
             extraDesks.push_back(std::move(p));
         }
     }

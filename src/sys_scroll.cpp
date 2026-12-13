@@ -11,6 +11,7 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstring>
 #include <vector>
@@ -36,6 +37,9 @@ constexpr int kMinOverlap = 12; // rows two views must share to be matched
 constexpr float kMatchShare = 0.8f; // of the shared rows with something on them, this many must agree exactly: a caret or an animation may differ
 constexpr int kBuckets = 32; // a row's coarse look: its grey in this many runs across, for the near match
 constexpr float kNearMax = 7.0f; // mean difference per run of rows near matched, of 255: a half pixel moves a little, another line a lot
+constexpr int kCell = 16, kCellHits = 10; // a float is found in cells this many pixels across, each with at least this many edges that held still
+constexpr LONG kFloatPad = 3; // round it, for its soft shadow
+constexpr double kFloatMaxShare = 0.12; // a float covers this much of the view at most: anything bigger is the page's own, not a button over it
 constexpr float kHintSlack = 0.15f; // the shift the tree's numbers foretell is searched this share of the view either way
 constexpr LONG kMinScrollW = 48; // a moved box narrower than this was a caret or a spinner, not the page
 constexpr float kProbes[][2] = {{0.5f, 0.5f}, {0.25f, 0.5f}, {0.75f, 0.5f}, {0.5f, 0.75f}, {0.5f, 0.3f}}; // where the wheel is tried, as shares of the area, after where it was picked
@@ -261,17 +265,73 @@ Fit Match(const Rows& a, const Rows& b, int h, int top, int bottom, int hint) { 
 }
 
 struct Stitch { // the long picture, view by view
+    struct Span { // rows of the picture, and the columns of them, still showing something that floats over the page
+        int y0, y1, x0, x1;
+    };
+    struct Placed { // where a view's own rows went: its first row's place in the picture, and the rows of it that were taken
+        int at, from, to;
+    };
     UINT w = 0, h = 0;
     size_t row = 0, maxRows = 0;
     std::vector<uint8_t> a, out; // the last view placed; the picture so far
     Rows ra;
     int top = -1, bottom = -1; // the bars, once a first move shows them
     bool full = false;
+    int viewAt = 0; // the picture's row the newest view's first row is
+    RECT float_{}; // in the view: a button or a bubble that stays put on the screen while the page moves under it
+    std::vector<Placed> placed;
+    std::vector<Span> holes; // where it was caught: filled from a later view, once the page under it has scrolled clear
 
     void Begin(const std::vector<uint8_t>& first, UINT width, UINT height) {
         w = width, h = height, row = (size_t)w * 4, maxRows = (std::max)((size_t)h, kMaxPixels / w);
         a = first, out = first, ra = Fingerprint(a, w, h);
+        placed = {{0, 0, (int)h}};
     }
+
+    RECT Floating(const std::vector<uint8_t>& b, int dy) const { // what stayed where it was on the screen while the page moved: flat colour and lines running down the page don't count, a patch of edges does
+        int cols = (int)(w + kCell - 1) / kCell, rows = (int)(h + kCell - 1) / kCell;
+        std::vector<uint16_t> hits((size_t)cols * rows);
+        const uint32_t* pa = reinterpret_cast<const uint32_t*>(a.data());
+        const uint32_t* pb = reinterpret_cast<const uint32_t*>(b.data());
+        for (int y = top; y + 1 < (int)h - bottom; ++y)
+            for (int x = 0; x < (int)w; ++x) {
+                size_t i = (size_t)y * w + x;
+                uint32_t v = pb[i] & kRgb;
+                if (v != (pa[i] & kRgb) || v == (pb[i + w] & kRgb)) continue; // it moved, or it's no edge across
+                ++hits[(size_t)(y / kCell) * cols + x / kCell];
+            }
+        RECT r = {LONG_MAX, LONG_MAX, -1, -1};
+        for (int cy = 0; cy < rows; ++cy)
+            for (int cx = 0; cx < cols; ++cx)
+                if (hits[(size_t)cy * cols + cx] >= kCellHits)
+                    r = {(std::min)(r.left, (LONG)(cx * kCell)), (std::min)(r.top, (LONG)(cy * kCell)), (std::max)(r.right, (LONG)((cx + 1) * kCell)), (std::max)(r.bottom, (LONG)((cy + 1) * kCell))};
+        if (r.right < 0 || dy <= 0) return {};
+        r = {(std::max)(r.left - kFloatPad, 0L), (std::max)(r.top - kFloatPad, (LONG)top), (std::min)(r.right + kFloatPad, (LONG)w), (std::min)(r.bottom + kFloatPad, (LONG)(h - bottom))};
+        bool bubble = (r.bottom - r.top) * 2 < (LONG)h && (double)(r.right - r.left) * (r.bottom - r.top) < (double)w * h * kFloatMaxShare; // a sidebar that doesn't scroll is no bubble: there's no page under it to bring back
+        return bubble ? r : RECT{};
+    }
+
+    void Mark(const Placed& p) { // the part of a view's own rows the float covered
+        int y0 = (std::max)(p.from, (int)float_.top), y1 = (std::min)(p.to, (int)float_.bottom);
+        if (y1 > y0) holes.push_back({p.at + y0, p.at + y1, (int)float_.left, (int)float_.right});
+    }
+
+    void Fill(const std::vector<uint8_t>& v) { // rows under a float, now clear of it in this view: the page as it really is there
+        int rows = (int)(out.size() / row);
+        std::vector<Span> left;
+        for (const Span& s : holes) {
+            int run = -1;
+            for (int y = s.y0; y <= s.y1; ++y) {
+                int vy = y - viewAt;
+                bool clear = y < s.y1 && y < rows && vy >= top && vy < (int)h - bottom && (vy < float_.top || vy >= float_.bottom);
+                if (clear) memcpy(out.data() + (size_t)y * row + (size_t)s.x0 * 4, v.data() + (size_t)vy * row + (size_t)s.x0 * 4, (size_t)(s.x1 - s.x0) * 4);
+                if (!clear && y < s.y1 && run < 0) run = y;
+                if ((clear || y == s.y1) && run >= 0) left.push_back({run, y, s.x0, s.x1}), run = -1;
+            }
+        }
+        holes.swap(left);
+    }
+
     int Add(const std::vector<uint8_t>& b, int hint) { // rows added: 0 nothing moved, -1 it couldn't be placed
         Rows rb = Fingerprint(b, w, h);
         Fit fit = Match(ra, rb, (int)h, top, bottom, hint);
@@ -280,11 +340,28 @@ struct Stitch { // the long picture, view by view
         if (top < 0) { // the bars are known now: the footer leaves the picture and comes back once, at the end
             top = fit.top, bottom = fit.bottom;
             out.resize((size_t)(h - bottom) * row);
+            placed[0].to = (int)h - bottom;
         }
+        RECT f = Floating(b, fit.dy);
         size_t have = out.size() / row;
         size_t add = (std::min)((size_t)fit.dy, maxRows > have + bottom ? maxRows - have - bottom : 0);
         size_t from = (size_t)(h - bottom - fit.dy);
         out.insert(out.end(), b.begin() + from * row, b.begin() + (from + add) * row);
+        viewAt += fit.dy;
+        placed.push_back({viewAt, (int)from, (int)(from + add)});
+        if (f.right > f.left) { // a float seen: every view's rows under it are marked, the earlier ones too the first time
+            bool grew = float_.right <= float_.left || f.left < float_.left || f.top < float_.top || f.right > float_.right || f.bottom > float_.bottom;
+            float_ = float_.right > float_.left ? RECT{(std::min)(f.left, float_.left), (std::min)(f.top, float_.top), (std::max)(f.right, float_.right), (std::max)(f.bottom, float_.bottom)} : f;
+            if (grew) {
+                holes.clear();
+                for (const Placed& p : placed) Mark(p);
+            } else {
+                Mark(placed.back());
+            }
+        } else if (float_.right > float_.left) {
+            Mark(placed.back());
+        }
+        Fill(b);
         a = b, ra = std::move(rb);
         full = add < (size_t)fit.dy; // as long as it can be
         return fit.dy;

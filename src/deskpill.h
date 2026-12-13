@@ -79,6 +79,9 @@ public:
     std::function<void()> onOpen, onEdit, onDone; // a click, a right click, the editor gone
     std::function<void()> onLook, onStudioDone; // the editor wants another theme showing; the widgets editor gone
     std::function<void()> onDrag; // something dragged onto it: the panel's shelf takes it
+    std::function<void(bool held)> onDodge; // asked out of the way: alt held over it, or a middle click or sideways flick
+    void Aside(bool on); // an empty region: nothing of it shows and every click lands on what's under it
+    HWND Window() const { return hwnd; }
 
 private:
     struct Spec { // what's kept; a working copy while editing, saved as each drag lands
@@ -201,6 +204,9 @@ private:
     D2D1_POINT_2F view{}; // the window's corner on the screen, dips
     bool onApp = false, previewApps = false;
     bool wantUp = false, editing = false, leaving = false, dirty = false, hot = false, tracking = false;
+    bool aside = false; // stepped aside for the dodge
+    float flick = 0; // a sideways swipe, gathered until it's a real one
+    ULONGLONG flickAt = 0;
     anim::Spring appear; // 0 away .. 100 in place
     Pose pose; // what's drawn; follows Goal while editing
     Pose rest; // what's drawn at rest
