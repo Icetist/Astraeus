@@ -129,7 +129,7 @@ int64_t ElapsedAt(const Track& t, uint64_t tickMs) { // extrapolate position fro
 
 bool MusicApp(const std::wstring& id) { // the players people listen to music in, by their app id
     static const wchar_t* const kApps[] = {L"spotify", L"applemusic", L"itunes", L"tidal", L"deezer", L"amazonmusic", L"amazon music", L"youtube-music",
-                                           L"youtubemusic", L"youtube music", L"ytmdesktop", L"soundcloud", L"pandora", L"qobuz", L"cider", L"plexamp", L"foobar2000", L"musicbee",
+                                           L"youtubemusic", L"youtube music", L"ytm-rs.exe", L"ytmdesktop", L"soundcloud", L"pandora", L"qobuz", L"cider", L"plexamp", L"foobar2000", L"musicbee",
                                            L"aimp", L"winamp", L"zunemusic", L"dopamine", L"anghami", L"jiosaavn",
                                            L"cinhimbnkk", L"cinhimbnkkaeohfgghhklpknlkffjgod", L"pjibgclleladliembfgfagdaldikeohf"}; // youtube music and spotify installed as web apps
     const std::wstring low = Lower(id);
