@@ -193,11 +193,11 @@ void WxCard(PageCtx& p, const D2D1_RECT_F& r) {
     }
     c.Icon(fmt::WxIcon(wx.code, wx.isDay), {r.left + 32, r.top + 34}, 30, t.accent, true); // day/night icon variant
     bool clock = Height(r) >= 120 && Width(r) >= 170; // room for the stacked clock in the card's empty right strip
+    wchar_t fmt24[4] = {};
+    bool h24 = GetLocaleInfoEx(LOCALE_NAME_USER_DEFAULT, LOCALE_ITIME, fmt24, 4) > 0 && fmt24[0] == L'1'; // the user's 12/24 hour choice
     if (clock) {
         SYSTEMTIME st;
         GetLocalTime(&st);
-        wchar_t fmt24[4] = {};
-        bool h24 = GetLocaleInfoEx(LOCALE_NAME_USER_DEFAULT, LOCALE_ITIME, fmt24, 4) > 0 && fmt24[0] == L'1'; // the user's 12/24 hour choice
         int hour = h24 ? st.wHour : (st.wHour + 11) % 12 + 1;
         wchar_t hh[4], mm[4];
         swprintf_s(hh, L"%02d", hour);
@@ -209,8 +209,14 @@ void WxCard(PageCtx& p, const D2D1_RECT_F& r) {
     }
     float textW = clock ? Width(r) - (std::min)(Height(r) * 0.36f, 58.0f) * 1.25f - 26 : 162; // weather keeps left of the clock
     c.Text(fmt::Temp(wx.tempC, (p.m.fahr != 0)), Rect(r.left + 14, r.top + 52, textW + 8, 62), Weight::Thin, 52, t.text);
-    c.Text(fmt::WxText(wx.code), Rect(r.left + 18, r.top + 110, textW, 18), Weight::Regular, 13, t.text);
-    std::wstring sub = clock ? wx.place : wx.place + L"  ·  " + fmt::Temp(wx.highC, (p.m.fahr != 0)) + L" / " + fmt::Temp(wx.lowC, (p.m.fahr != 0)); // place · hi / lo
+    std::wstring now = fmt::WxText(wx.code);
+    if (wx.feelsC > sys::kNoTemp) { // in words only where they fit whole
+        std::wstring both = now + L", feels " + fmt::Temp(wx.feelsC, (p.m.fahr != 0));
+        if (c.Measure(both, Weight::Regular, 13) <= textW) now = both;
+    }
+    c.Text(now, Rect(r.left + 18, r.top + 110, textW, 18), Weight::Regular, 13, t.text);
+    std::wstring soon = sys::WxSoon(wx, h24); // rain on its way matters more than where you are
+    std::wstring sub = !soon.empty() ? soon : clock ? wx.place : wx.place + L"  ·  " + fmt::Temp(wx.highC, (p.m.fahr != 0)) + L" / " + fmt::Temp(wx.lowC, (p.m.fahr != 0)); // place · hi / lo
     c.Text(sub, Rect(r.left + 18, r.top + 129, textW, 16), Weight::Light, 11.5f, t.textDim);
 }
 
@@ -219,10 +225,11 @@ void SwitchTile(PageCtx& p, int id, const D2D1_RECT_F& r) { // wi-fi, bluetooth,
     const Theme& t = p.shell;
     Model& m = p.m;
     if (id == Model::kHmWifi) {
-        bool wifi = m.radios.WifiOn();
-        std::wstring wifiTxt = !m.radios.HasWifi() ? L"Unavailable" : !wifi ? L"Off" : m.net.ssid.empty() ? L"On" : m.net.ssid; // ssid when connected
-        if (w::Tile(ui, t, Ui::Id("tg.wifi"), r, wifi ? glyph::Wifi : glyph::WifiOff, L"Wi-Fi", wifiTxt, wifi, m.radios.HasWifi())) m.radios.SetWifi(!wifi);
-        if (m.radios.HasWifi() && !arranging) {
+        const bool here = m.radios.HasWifi() || m.net.wifiLink; // some drivers list no radio at all, though the pc is on wi-fi
+        const bool wifi = m.radios.WifiOn() || m.net.wifiLink;
+        std::wstring wifiTxt = !here ? L"Unavailable" : !wifi ? L"Off" : !m.net.ssid.empty() ? m.net.ssid : m.net.wifiLink ? L"Connected" : L"On"; // ssid when connected
+        if (w::Tile(ui, t, Ui::Id("tg.wifi"), r, wifi ? glyph::Wifi : glyph::WifiOff, L"Wi-Fi", wifiTxt, wifi, here) && m.radios.HasWifi()) m.radios.SetWifi(!wifi);
+        if (here && !arranging) {
             ownMenu.push_back(r);
             if (ui.RClick(r)) m.OpenWifi(); // right click: network picker
         }

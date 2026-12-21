@@ -12,6 +12,7 @@
 #include "hud.h"
 #include "config.h"
 #include "model.h"
+#include "clipmark.h"
 #include "clipstudio.h"
 #include "shot_editor.h"
 #include "shot_overlay.h"
@@ -41,8 +42,8 @@ public:
     bool forcedUp = false; // brought up over a fullscreen app for a game's pill: hidden again once it has gone
     bool CanShowOver() const; // false when a game holds this screen in exclusive fullscreen: nothing can be drawn over it
     void GameEvent(int event); // a game started or closed: its pill, or its sound where the pill can't be seen
-    void ClipStarted(int secs); // the clip key pressed: its sound and pill at once
-    void ClipDone(bool saved, const std::wstring& text); // the file written, or why not: only a failure is heard
+    void ClipStarted(int secs, int after); // the clip key pressed: its pill or mark at once. after: the seconds of it still to come
+    void ClipDone(bool saved, const std::wstring& text); // the file written, or why not: heard and seen either way
     void RingAlarm(); // interactive alarm island drop (or panel refresh if open)
     bool AskDrink(); // the water reminder in the alarm's banner: drink or snooze; false when nothing's free to show it
     void SetFull(bool on); // fullscreen app present, stay out of the way
@@ -100,6 +101,11 @@ private:
     void RecStop();
     void RecTick(); // once a second while recording: the chip's time, and a stop if the disk gave up
     std::unique_ptr<DeskPill> desk; // the long pill: its own window, on its own edge
+    ClipMark saveMark; // a clip's news while a game has this screen: the panel and its device stay away
+    int markSecs = 0; // recording for this long with the game in front
+    void MarkTick(); // once a second: its pictures drawn ahead, a moment after recording began
+    ClipMark::Look MarkLook() const;
+    bool ClipNews(const ClipMark::Words& w, bool mute); // true: a game has the screen and the pill stays down, the mark or the sound said it. mute: no sound of its own was played
     std::vector<std::unique_ptr<DeskPill>> extraDesks; // pills on other monitors when every-screen is on
     int deskEveryNow = -1; // the every-screen option the pills were made for; -1 none yet, so the first second after a start makes them
     void SyncDeskPills();
@@ -110,6 +116,10 @@ private:
     }
     bool pillView = false; // nothing of an app's lies under it
     bool longHeld = false; // it's standing in for the small pill over an app: called by a hover, or held by the stay rules
+    bool deskFull = false; // a fullscreen app keeps a long pill away: what it held of the gpu goes at once
+    ULONGLONG deskGpuAt = 0; // since when no long pill is on their shared device; 0: one is, or it's still wanted
+    void RestDeskGpu(); // no long pill up for a while: their device goes, as the panel's does
+    void TidyDesk(); // a long pill is gone or at rest: idle memory back to windows, unless something else is on screen or moving
     void SyncDesk(); // it comes or goes with the desktop, the panel and fullscreen apps
     void WidgetStudio(); // the widgets, tools tiles or pages, arranged and added to over the wallpaper
     void DeskEdit(int from = Model::kEditFromLong); // the editor, on this screen; the panel and the island step aside. from: which pill asked
@@ -254,7 +264,7 @@ private:
     void FreeStrips();
     static LRESULT CALLBACK StripProc(HWND, UINT, WPARAM, LPARAM);
     ComPtr<ID2D1Geometry> BuildShape(float h, float w) const;
-    void DrawBody(float h, float dt, double now);
+    void DrawBody(float h, float dt, float uiDt, double now); // uiDt: the page's own step, the whole gap while its slow motion runs
     void DrawPeek(float h);
     void DrawAlarmRing(float h);
     void EndAlarmBanner();
@@ -278,6 +288,11 @@ private:
     ComPtr<ID2D1Bitmap1> skyLayer; // only while the open panel rests: let go as it closes
     uint64_t skyKey = 0;
     uint64_t trimKey = 0; // the resting pill the last cache trim was scheduled for
+    bool trimOwed = false; // something was let go since the last trim: without it, a trim only brings page faults. the launch has its own, below
+    bool warmTrim = true; // the one after the launch is still to come
+    int memTick = 0; // seconds toward the next look at free memory
+    bool Settled() const; // nothing open, up full screen, moving or about to open
+    void LowMemory(); // memory started running out: what nobody looks at goes
     bool devWide = false; // this device has drawn more than the pill: once a pill rests again it moves to a fresh one
     float IslandSpan() const { return Side() ? kIslandSide : kIslandW; } // pill length along its edge
     void ShowIsland(); // small pill instead of the panel, over maximized apps
@@ -286,7 +301,7 @@ private:
     void SyncStay(); // the pill comes back by itself, or goes once nothing holds it up
     void WatchDesk(); // pill on the desktop: the window hooks go on with the option and off without it
     void UnwatchDesk();
-    void OnDeskTimer(); // the windows have settled: is the desktop what's under the island now
+    void OnDeskTimer(bool fromWindows = true); // the windows have settled: is the desktop what's under the island now. false: only the periodic recheck
     void HookFront(HWND front); // the front app's own moves: maximize, snap and win+arrows change no focus
     static void CALLBACK DeskEvent(HWINEVENTHOOK, DWORD ev, HWND w, LONG obj, LONG child, DWORD, DWORD);
     HWINEVENTHOOK deskHooks[3] = {}; // focus changed, a move or resize ended, a minimize began or ended
@@ -294,6 +309,7 @@ private:
     DWORD frontThread = 0;
     bool deskOn = false; // the hooks are in: the option was on last second
     bool deskView = false; // nothing of an app's under the island, or the desktop has the focus
+    bool deskOver = false; // the last answer to whether an app's under the pill
     bool lookAppsOn = false; // the over-apps look was on last second
     bool overFull = false; // staying up over a fullscreen app, by the option
     int deskRecheck = 0; // seconds toward another look at what's under it: a window can open or close with no event worth trusting
@@ -446,6 +462,13 @@ private:
     D2D1_MATRIX_3X2_F shapeXform = D2D1::Matrix3x2F::Identity(); // this frame's shape placement, the glass mask reuses it
     std::wstring peekTitle, peekDetail;
     std::wstring peekCover, peekExe; // a game's picture, drawn where the icon goes
+    enum PeekAct { kActNone, kActNotGame, kActRecord };
+    int peekAct = kActNone; // a game's pill: its one chip, "not a game" on a start, "record" on a program asked about
+    std::wstring peekActId; // the game the chip is about: another may have begun since
+    D2D1_RECT_F peekActR{}; // the chip in window dips, for the tap
+    bool peekActHot = false;
+    void PeekAnswer(); // the chip tapped
+    void AskGame(); // a program in no list filled its screen a while: record it?
     int peekIcon = 0;
     float dragOff = 0, dragY0 = 0, dragY = 0, dragVel = 0, pressTo = 0; // drag state, vel for fling
     double dragT = 0;
@@ -470,8 +493,10 @@ private:
     int framesSeen = 0, framesLate = 0; // the governor's window of animation frames
     UINT fastSync = 1; // vsyncs per animation frame: 1 normally, more on a machine that can't keep up
     double typedAt = -10; // the last key into a field: echoes go out at full rate, not the caret's idle pace
-    bool lastFast = false;
+    bool lastFast = false, lastAmbient = false; // the last frame was animating, or only had slow motion in it: neither, and the next one comes out of rest
     double syncRetry = 0; // when to try full rate again
+    double OnRefresh(double from) const; // the first moment from then on that's just past a screen refresh
+    void ArmGlass(UINT refreshes); // books the next glass frame
     void Govern(bool fast, double gap); // steps animation down to a rate the machine holds, and back up
     bool needsFrame = false;
     double perfT0 = 0, perfDraw = 0;
@@ -531,7 +556,8 @@ private:
     std::unique_ptr<Canvas> canvas;
 
     uint64_t coverId = 0;
-    ComPtr<IWICBitmapSource> coverSrc;
+    bool hasCover = false; // the song's cover could be read: the media theme is made from it, whether or not coverSrc is still held
+    ComPtr<IWICBitmapSource> coverSrc; // its pixels, for the next device; let go with the device when memory is short
     ComPtr<ID2D1Bitmap1> cover;
     ComPtr<ID2D1Bitmap> coverBlur;
     ComPtr<ID2D1Bitmap> coverBack; // the media page's full-bleed backdrop, baked once per cover while the panel shows

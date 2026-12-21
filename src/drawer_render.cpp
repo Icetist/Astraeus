@@ -8,6 +8,7 @@
 #include "entry.h"
 #include "faces_state.h"
 #include "glyphs.h"
+#include "mem.h"
 #include "pages.h"
 #include "chrome.h"
 #include "starfall.h"
@@ -16,6 +17,8 @@
 namespace {
 
 int studioFrom = Model::kPgGames; // the page that opened the clip studio
+constexpr UINT64 kTexMem[] = {24ull << 20, 16ull << 20, 8ull << 20}; // d2d's own cache at most, by mem::Level
+constexpr UINT kCoverPx = 480; // the cover's longest side, at most
 constexpr float kThemeSec = 0.8f; // palette crossfade duration
 constexpr float kFlipRate = 3.4f; // the cover's turn, ~0.7 s
 constexpr float kRailEase = 14; // the rail's scroll glide rate
@@ -139,7 +142,7 @@ bool MakeDev(ComPtr<ID3D11Device>& d3d, ComPtr<ID2D1DeviceContext>& ctx) { // a 
     ComPtr<IDXGIDevice> dxgi;
     ComPtr<ID2D1Device> device;
     if (FAILED(d3d.As(&dxgi)) || FAILED(gfx::D2D()->CreateDevice(dxgi.Get(), &device))) return false; // d2d device on top of d3d
-    device->SetMaximumTextureMemory(24ull << 20); // d2d's own cache (glyph atlases, scratch layers) stays small however long a session runs
+    device->SetMaximumTextureMemory(kTexMem[mem::Now()]); // d2d's own cache (glyph atlases, scratch layers) stays small however long a session runs
     return SUCCEEDED(device->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &ctx));
 }
 
@@ -208,6 +211,7 @@ bool Drawer::EnsureDev() {
 
 bool Drawer::RenewDev() {
     if (!ctx || !canvas || stage || (!glass && !(swap && visual && dcomp))) return false;
+    trimOwed = true; // the trim below comes with the new device's first frame: one more once that has settled
     // the old device goes first: the driver hands its pools back only once no device is left. nothing is committed in between, so the pill never blinks
     if (glass) GlassRenew(nullptr); // its surface off the content visual, the blur and outline stay
     else visual->SetContent(nullptr);
@@ -359,6 +363,8 @@ void Drawer::SyncMediaLyrics(double now) {
 }
 
 void Drawer::FreeDev() {
+    if (ctx || d3d) trimOwed = true;
+    lastFast = lastAmbient = false; // whatever was moving stopped with it: the next frame starts from rest
     revealSnap.Reset(); // made on this device; the frame in memory stays, and the next device draws it (into or out of glass)
     revealBlur.Reset();
     if (ctx) ctx->SetTarget(nullptr); // nothing left pointing at the backbuffer
@@ -369,6 +375,7 @@ void Drawer::FreeDev() {
     coverBlur.Reset();
     coverBack.Reset();
     coverPrev.Reset(); // the flip's old cover too: it would hold the device
+    if (mem::Now() >= mem::Tight) coverSrc.Reset(); // decoded again from the song's own bytes; with room it stays, and the drop doesn't wait for that
     ForgetShelfArt(); // its previews belong to this device
     ForgetGameArt(); // and the games' pictures
     ForgetCaptureArt(); // and the captures'
@@ -391,13 +398,17 @@ void Drawer::FreeDev() {
     ctx.Reset();
     gfx::Settle(d3d.Get());
     d3d.Reset();
-    if (!opened && !peeking) gfx::GiveBack(); // closed: hand it all back; mid-use (a dpi or look change) would only stutter
+    if (!opened && !peeking) trimOwed = false, gfx::GiveBack(); // closed: hand it all back, and the next pill needn't trim again; mid-use (a dpi or look change) would only stutter
 }
 
-ComPtr<ID2D1Bitmap> Drawer::Blur(ID2D1Bitmap1* source) { return gfx::BakeBlur(ctx.Get(), source, 26.0f); } // heavy blur for backdrop
+ComPtr<ID2D1Bitmap> Drawer::Blur(ID2D1Bitmap1* source) { return gfx::BakeBlur(ctx.Get(), source, 26.0f, gfx::kHeavyScale); } // heavy blur for backdrop
 
 void Drawer::SyncCover() {
     uint64_t id = model.hasTrack ? model.track.coverId : 0;
+    auto decode = [&] {
+        const auto& bytes = model.track.cover;
+        if (bytes && !bytes->empty()) coverSrc = gfx::Decode(bytes->data(), bytes->size(), kCoverPx);
+    };
     if (id != coverId) {
         coverId = id;
         bool turn = opened && !model.reduceMotion; // turns over only where someone sees it; calm motion just crossfades
@@ -406,10 +417,14 @@ void Drawer::SyncCover() {
         cover.Reset();
         coverBlur.Reset();
         coverBack.Reset();
-        const auto& bytes = model.track.cover;
-        if (id != 0 && bytes && !bytes->empty()) coverSrc = gfx::Decode(bytes->data(), bytes->size(), 480); // decode capped at 480px
-        if (coverSrc && cfg.albumCol) SetMedia(Make(mediaSeed = theme::FromBmp(coverSrc.Get()))); // tint media page from art
+        if (id != 0) decode();
+        hasCover = coverSrc != nullptr;
+        if (hasCover && cfg.albumCol) SetMedia(Make(mediaSeed = theme::FromBmp(coverSrc.Get()))); // tint media page from art
         else SetMedia(shellTo); // no art, follow shell theme
+    }
+    if (hasCover && !cover && !coverSrc) { // let go with the last device: only the pixels again, its colors are in the theme already
+        decode();
+        hasCover = coverSrc != nullptr; // no memory for it: not tried again every frame
     }
     if (coverSrc && !cover && SUCCEEDED(ctx->CreateBitmapFromWicBitmap(coverSrc.Get(), nullptr, &cover))) // gpu upload, redone after device loss
         coverBlur = Blur(cover.Get());
@@ -497,7 +512,7 @@ void Drawer::SyncLook() {
     tintNow = tint;
     if (rebuild) FreeDev(); // the caller rebuilds it right away for the new appearance
     SetShell(Make(shellSeed)); // media follows unless album tinted
-    if (coverSrc && cfg.albumCol) SetMedia(Make(mediaSeed));
+    if (hasCover && cfg.albumCol) SetMedia(Make(mediaSeed));
     if (!sweep) {
         revealSnap.Reset();
         revealPix.clear();
@@ -557,7 +572,7 @@ void Drawer::SetShell(const Theme& t) {
     shellFrom = shellNow;
     shellTo = t;
     shellT = 0;
-    if (!coverSrc || !cfg.albumCol) SetMedia(t); // media follows shell unless album tinted
+    if (!hasCover || !cfg.albumCol) SetMedia(t); // media follows shell unless album tinted
 }
 
 void Drawer::SetMedia(const Theme& t) {
@@ -622,7 +637,7 @@ D2D1_POINT_2F Drawer::BodyOrg(float h) const {
                         : D2D1_POINT_2F{winH - h, cfg.fillet};
 }
 
-void Drawer::DrawBody(float h, float dt, double now) {
+void Drawer::DrawBody(float h, float dt, float uiDt, double now) {
     float panelW = CW(), panelH = CH();
     D2D1_POINT_2F org = BodyOrg(h);
     D2D1_MATRIX_3X2_F base = D2D1::Matrix3x2F::Translation(org.x, org.y);
@@ -637,7 +652,7 @@ void Drawer::DrawBody(float h, float dt, double now) {
     Input local = input;
     local.mouse = {input.mouse.x - org.x, input.mouse.y - org.y}; // mouse into panel space
     local.pressPos = {input.pressPos.x - org.x, input.pressPos.y - org.y};
-    ui.Begin(*canvas, local, dt, now);
+    ui.Begin(*canvas, local, uiDt, now);
     bool touring = tourStep >= 0; // the tour is up: the panel shows, only its card takes a press
     bool covered = touring || newsView != 0; // the update's screen covers it all: nothing under it takes a press
     ui.Block(covered);
@@ -914,6 +929,7 @@ void Drawer::StageFrame() {
     if (stage->Done() && (!twin || twin->Done())) { // their windows, devices and audio capture all go with them
         twin.reset();
         stage.reset();
+        trimOwed = true;
         stageBack = stageAway = stageHalo = false;
     }
 }
@@ -956,6 +972,20 @@ void Drawer::DrawPeek(float h) {
         return;
     }
     float textW = (std::min)(340.0f, (std::max)(60.0f, area.right - (cx - 84) - 16.0f));
+    if (peekAct != kActNone) { // its one chip: on the right along the top, under the words on a side
+        constexpr float kChipW = 104, kChipH = 26, kChipGap = 8, kChipBelow = 26;
+        const D2D1_RECT_F chip = Side() ? Rect(cx - 84, cy + kChipBelow, kChipW, kChipH) : Rect(cx - 84 + textW - kChipW, cy - kChipH / 2, kChipW, kChipH);
+        if (!Side()) textW = (std::max)(60.0f, textW - kChipW - kChipGap);
+        canvas->Fill(chip, kChipH / 2, t.track.Mix(t.cardHi, peekActHot ? 0.65f : 0.35f).Alpha(a));
+        canvas->Stroke(chip, kChipH / 2, (peekActHot ? t.accent.Alpha(0.55f) : t.hairTop).Alpha(a), 1);
+        canvas->Text(peekAct == kActNotGame ? L"Not a game" : L"Record", chip, Weight::Medium, 11.5f, t.text.Alpha(a), Align::Center); // read out as the chip's own words
+        D2D1_MATRIX_3X2_F xf{};
+        ctx->GetTransform(&xf); // the pill is drawn turned to its edge: the tap comes in window dips
+        const D2D1::Matrix3x2F& m = *D2D1::Matrix3x2F::ReinterpretBaseType(&xf);
+        const D2D1_POINT_2F p0 = m.TransformPoint({chip.left, chip.top}), p1 = m.TransformPoint({chip.right, chip.bottom});
+        peekActR = {(std::min)(p0.x, p1.x), (std::min)(p0.y, p1.y), (std::max)(p0.x, p1.x), (std::max)(p0.y, p1.y)};
+        hand = peekActHot;
+    }
     if (peekDetail.empty()) {
         canvas->Text(peekTitle, Rect(cx - 84, cy - 11, textW, 22), Weight::Medium, 15, t.text.Alpha(a));
     } else if (peekTitle.empty()) {

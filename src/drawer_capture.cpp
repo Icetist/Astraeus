@@ -9,12 +9,20 @@
 #include <wincodec.h>
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <ctime>
+#include <deque>
+#include <exception>
+#include <functional>
+#include <mutex>
+#include <new>
 #include <thread>
+#include <utility>
 
 #include "glyphs.h"
 #include "pages.h"
+#include "shot_canvas.h"
 #include "sys_grab.h"
 #include "sys_keys.h"
 
@@ -24,9 +32,29 @@ constexpr UINT kCapSettleMs = 220; // the panel has left the screen before it's 
 constexpr UINT kSecMs = 1000;
 constexpr int kNameTries = 999;
 constexpr wchar_t kChipClass[] = L"AstraeusRecChip";
+constexpr wchar_t kOutClass[] = L"AstraeusShotOut";
 constexpr float kChipH = 40, kChipPad = 14, kChipBtn = 30, kChipMargin = 18, kChipR = 20, kChipDot = 5;
 const wchar_t* const kShotExt[] = {L".png", L".jpg", L".jxr"};
 bool fromKey = false; // the capture being asked for came from a key, not the panel's buttons
+shot::Marks capMarks; // what was drawn on the capture ShotDone is about to be given
+std::vector<std::wstring> capWriting; // files being written: no other picture takes their names
+struct Said {
+    std::wstring title, detail;
+} capLater; // what went wrong while a capture had the screen: said once it has gone
+
+#ifdef SHOT_BENCH // how long a key press takes to be seen, for the debugger's output
+LARGE_INTEGER benchAsked{}, benchCaught{};
+void BenchSeen() {
+    if (!benchAsked.QuadPart) return;
+    LARGE_INTEGER at{}, rate{};
+    QueryPerformanceCounter(&at), QueryPerformanceFrequency(&rate);
+    wchar_t line[96];
+    swprintf_s(line, L"capture: key to overlay %.1f ms, pictures to overlay %.1f ms\n", (double)(at.QuadPart - benchAsked.QuadPart) * 1000 / (double)rate.QuadPart,
+               (double)(at.QuadPart - benchCaught.QuadPart) * 1000 / (double)rate.QuadPart);
+    OutputDebugStringW(line);
+    benchAsked.QuadPart = 0;
+}
+#endif
 
 std::wstring Stamp() { // "2026-11-28 231205": sorts by time, as windows' own screenshots do
     std::time_t t = std::time(nullptr);
@@ -39,7 +67,8 @@ std::wstring Stamp() { // "2026-11-28 231205": sorts by time, as windows' own sc
 
 std::wstring FreeName(const std::wstring& dir, const std::wstring& base, const std::wstring& ext) {
     std::wstring p = dir + L"\\" + base + ext;
-    for (int i = 2; GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES && i <= kNameTries; ++i) p = dir + L"\\" + base + L" (" + std::to_wstring(i) + L")" + ext;
+    auto taken = [](const std::wstring& n) { return GetFileAttributesW(n.c_str()) != INVALID_FILE_ATTRIBUTES || std::find(capWriting.begin(), capWriting.end(), n) != capWriting.end(); };
+    for (int i = 2; taken(p) && i <= kNameTries; ++i) p = dir + L"\\" + base + L" (" + std::to_wstring(i) + L")" + ext;
     return p;
 }
 
@@ -212,6 +241,216 @@ private:
 
 Chip chip;
 
+struct Parcel { // a picture on its way to the clipboard and a file
+    std::shared_ptr<const sys::grab::Picture> pic;
+    shot::Marks marks; // drawn into what's copied and saved, never into pic
+    shot::Type type; // what the marks' numbers are set in: only with marks
+    bool copy = false;
+    std::wstring path; // empty: no file
+    int format = 0, quality = 92;
+    std::function<void(const Parcel&)> done; // on the ui thread, once the clipboard has answered and the file is there or not
+
+    std::shared_ptr<const std::vector<uint8_t>> png; // for both, made once
+    bool saved = false, copied = false;
+    bool written = false, answered = false; // the worker has finished; the clipboard took it, or never will
+    int tries = 0;
+};
+
+template <class F>
+bool Rowed(const std::shared_ptr<const sys::grab::Picture>& pic, const shot::Marks& marks, const shot::Type& type, F&& use) { // the finished picture's rows, handed to use. any thread
+    if (marks.empty()) return use(sys::grab::Rows(*pic));
+    shot::Snapshot of;
+    of.pic = pic, of.type = type;
+    of.now.marks = marks;
+    for (const bool software : {false, true}) { // the graphics card first; without it when it's what failed
+        shot::Print print;
+        if (print.Open(of, software) && use(print.Rows())) return true;
+        if (!print.Failed()) return false;
+    }
+    return false;
+}
+
+class Outbox { // encodes pictures on one worker, in the order they were taken, and puts them on the clipboard from the ui thread. its window owns what was copied, so the big bitmap is only made when an app asks for it
+public:
+    Outbox() = default;
+    Outbox(const Outbox&) = delete;
+    Outbox& operator=(const Outbox&) = delete;
+    ~Outbox() { // astraeus is leaving: a file half written is finished first, and what's on the clipboard can still be pasted after
+        if (worker.joinable()) worker.join();
+        if (hwnd) DestroyWindow(hwnd);
+    }
+    bool Send(const std::shared_ptr<Parcel>& p) { // false: nothing of it will happen, and done isn't called
+        if (!Window()) return false;
+        p->answered = !p->copy;
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            todo.push_back(p);
+            if (running) return true;
+            running = true;
+        }
+        if (worker.joinable()) worker.join(); // it has nothing left to do: gone in an instant
+        try {
+            worker = std::thread([this] { Run(); });
+        } catch (const std::exception&) {
+            std::lock_guard<std::mutex> lock(mu);
+            running = false;
+            todo.clear();
+            return false;
+        }
+        return true;
+    }
+
+private:
+    static constexpr UINT kNewsMsg = WM_APP + 1;
+    static constexpr UINT_PTR kAgainTimer = 1;
+    static constexpr UINT kAgainMs = 60; // another app has the clipboard open: usually for an instant
+    static constexpr int kTries = 25;
+    struct News {
+        std::shared_ptr<Parcel> of;
+        bool last; // the file too; else the png is made
+    };
+
+    bool Window() {
+        static const bool registered = [] {
+            WNDCLASSW wc = {};
+            wc.lpfnWndProc = Proc;
+            wc.hInstance = GetModuleHandleW(nullptr);
+            wc.lpszClassName = kOutClass;
+            return RegisterClassW(&wc) != 0;
+        }();
+        if (registered && !hwnd) hwnd = CreateWindowExW(0, kOutClass, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, GetModuleHandleW(nullptr), this);
+        return hwnd != nullptr;
+    }
+
+    // on the worker
+    void Run() {
+        const bool com = SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED));
+        for (;;) {
+            std::shared_ptr<Parcel> p;
+            {
+                std::lock_guard<std::mutex> lock(mu);
+                running = !todo.empty(); // decided together with looking: one sent from here on starts another
+                if (!running) break;
+                p = std::move(todo.front());
+                todo.pop_front();
+            }
+            try {
+                Make(p);
+            } catch (const std::exception&) { // no memory for it: what's missing is said at the end
+            }
+            Tell(p, true);
+        }
+        if (com) CoUninitialize();
+    }
+    void Make(const std::shared_ptr<Parcel>& p) {
+        const bool png = p->format == sys::grab::kPng;
+        if (p->copy || png) {
+            auto made = std::make_shared<std::vector<uint8_t>>();
+            if (Rowed(p->pic, p->marks, p->type, [&](const sys::grab::Source& s) { return sys::grab::Png(s, *made); })) p->png = std::move(made);
+            if (p->copy) Tell(p, false); // the clipboard first: that's what they wait for
+        }
+        if (p->path.empty()) return;
+        if (png) p->saved = p->png && sys::grab::SaveFile(*p->png, p->path, true); // the same bytes, not made again
+        else if (p->format == sys::grab::kJxr) p->saved = sys::grab::Save(*p->pic, p->path, p->format, p->quality, true); // whole: it has the hdr
+        else p->saved = Rowed(p->pic, p->marks, p->type, [&](const sys::grab::Source& s) { return sys::grab::Save(s, p->path, p->format, p->quality, true); });
+    }
+    void Tell(const std::shared_ptr<Parcel>& p, bool last) {
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            news.push_back({p, last});
+        }
+        PostMessageW(hwnd, kNewsMsg, 0, 0);
+    }
+
+    // on the ui thread
+    void Hear() {
+        std::deque<News> got;
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            got.swap(news);
+        }
+        for (const News& n : got) {
+            Parcel& p = *n.of;
+            if (n.last) p.written = true, p.pic.reset(); // a big one: not a moment longer than needed
+            if (!p.answered && !p.tries) {
+                if (waiting) waiting->answered = true, Close(*std::exchange(waiting, nullptr)); // a newer picture: the older one would only be put over it
+                Offer(n.of);
+            }
+            Close(p);
+        }
+    }
+    void Offer(const std::shared_ptr<Parcel>& p) {
+        ++p->tries;
+        if (p->png && sys::grab::Offer(hwnd, *p->png)) kept = p->png, p->copied = p->answered = true; // after the offer: emptying our own clipboard let go of the last one
+        else if (!p->png || p->tries >= kTries || !SetTimer(hwnd, kAgainTimer, kAgainMs, nullptr)) p->answered = true;
+        else waiting = p;
+    }
+    void Again() {
+        KillTimer(hwnd, kAgainTimer);
+        if (!waiting) return;
+        const std::shared_ptr<Parcel> p = std::exchange(waiting, nullptr);
+        Offer(p);
+        Close(*p);
+    }
+    static void Close(Parcel& p) {
+        if (!p.written || !p.answered || !p.done) return;
+        const auto done = std::exchange(p.done, nullptr); // once
+        done(p);
+    }
+    void Render(UINT format) {
+        if (!kept) return;
+        const bool com = SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED)); // at the very end the app's own is gone already
+        sys::grab::Render(format, *kept);
+        if (com) CoUninitialize();
+    }
+    static LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
+        if (m == WM_NCCREATE) SetWindowLongPtrW(h, GWLP_USERDATA, (LONG_PTR)reinterpret_cast<CREATESTRUCTW*>(lp)->lpCreateParams);
+        auto* self = reinterpret_cast<Outbox*>(GetWindowLongPtrW(h, GWLP_USERDATA));
+        if (!self) return DefWindowProcW(h, m, wp, lp);
+        switch (m) {
+        case kNewsMsg: self->Hear(); return 0;
+        case WM_TIMER: self->Again(); return 0;
+        case WM_RENDERFORMAT: self->Render((UINT)wp); return 0; // an app asks for the bitmap promised with the png
+        case WM_RENDERALLFORMATS: // this window is going: what was promised is made now
+            if (self->kept && OpenClipboard(h)) {
+                if (GetClipboardOwner() == h) self->Render(CF_DIBV5);
+                CloseClipboard();
+            }
+            return 0;
+        case WM_DESTROYCLIPBOARD: self->kept.reset(); return 0; // something else was copied
+        }
+        return DefWindowProcW(h, m, wp, lp);
+    }
+
+    HWND hwnd = nullptr;
+    std::thread worker;
+    std::mutex mu; // over these three
+    std::deque<std::shared_ptr<Parcel>> todo;
+    std::deque<News> news;
+    bool running = false;
+    std::shared_ptr<Parcel> waiting; // for another app to let the clipboard go
+    std::shared_ptr<const std::vector<uint8_t>> kept; // on the clipboard, while it's ours
+};
+
+Outbox outbox;
+
+void BlackOut(sys::grab::Picture& pic, const shot::Marks& marks) { // what's covered, for reading its words: none may come out that the picture hides
+    for (const auto& m : marks) {
+        if (!shot::Veil(m->kind) || m->pts.size() < 2) continue;
+        const D2D1_RECT_F b = shot::Box(m->pts.front(), m->pts.back());
+        const D2D1_RECT_F r = shot::Meet({std::floor(b.left), std::floor(b.top), std::ceil(b.right), std::ceil(b.bottom)}, {0, 0, (float)pic.w, (float)pic.h}); // the same pixels the mark takes
+        for (UINT y = (UINT)r.top; y < (UINT)r.bottom; ++y) {
+            uint32_t* row = reinterpret_cast<uint32_t*>(pic.px.data() + (size_t)y * pic.w * 4);
+            std::fill(row + (UINT)r.left, row + (UINT)r.right, 0xFF000000u);
+        }
+    }
+}
+
+void SayLater(Drawer& d) { // the screen is free again: what went wrong meanwhile
+    const Said what = std::exchange(capLater, {});
+    if (!what.title.empty()) d.Peek(what.title, what.detail, glyph::Close, Model::kPgCapture);
+}
+
 }
 
 void Drawer::CapSync() {
@@ -253,6 +492,9 @@ void Drawer::CapAsk(int what) {
     if (what == Model::kCapStop) return RecStop();
     if (shotPick || shotEdit) return; // one at a time
     if (what == Model::kCapRecord && model.recorder) return;
+#ifdef SHOT_BENCH
+    QueryPerformanceCounter(&benchAsked);
+#endif
     capPending = what;
     UINT wait = what == Model::kCapShot && model.capDelay > 0 ? (UINT)model.capDelay * kSecMs : 0;
     if (opened && !fromKey) Close(), wait = (std::max)(wait, kCapSettleMs); // asked from the panel: it never lands in its own screenshot
@@ -266,11 +508,15 @@ void Drawer::CapGrab() {
     if (!what || shotPick || shotEdit) return;
     shotUse = what == Model::kCapShot ? ShotOverlay::kShot : ShotOverlay::kRecord; // a recording's window, screen or area is picked on the overlay too
     bool cursor = what == Model::kCapShot && model.capCursor;
-    auto screens = sys::grab::Screens(cursor); // every screen, in the same instant
+    bool keepHdr = what == Model::kCapShot && model.capFormat == sys::grab::kJxr; // nothing else has a use for it
+    auto screens = sys::grab::Screens(cursor, keepHdr); // every screen, in the same instant
     if (screens.empty()) {
         Peek(L"Nothing could be caught", L"Windows wouldn't hand the screen over", glyph::Close, Model::kPgCapture);
         return;
     }
+#ifdef SHOT_BENCH
+    QueryPerformanceCounter(&benchCaught);
+#endif
     shotPick = std::make_unique<ShotOverlay>(std::move(screens), shotUse, ShotOverlay::kRegion, cursor);
     if (!shotPick->Ok()) {
         shotPick.reset();
@@ -288,17 +534,25 @@ HANDLE Drawer::CapWait() const { return shotPick ? shotPick->Wait() : shotEdit ?
 void Drawer::CapFrame() {
     if (shotPick) {
         shotPick->Frame(Shell());
-        if (shotPick->Done()) CapPicked();
+#ifdef SHOT_BENCH
+        BenchSeen();
+#endif
+        if (!shotPick->Done()) return;
+        CapPicked();
+        if (!shotPick && !shotEdit) SayLater(*this);
         return;
     }
     if (shotEdit) {
         shotEdit->Frame(Shell());
         if (shotEdit->Done()) {
-            peekShot = shotEdit->Saved();
+            const std::wstring saved = shotEdit->Saved(), why = shotEdit->Why();
+            peekShot = saved;
             shotEdit.reset();
             gfx::GiveBack();
             SyncDesk(); // the long pill comes back; the island does by itself
             ++model.capEpoch;
+            if (!why.empty() && Peek(L"The editor had to close", why, glyph::Close, Model::kPgCapture)) peekShot = saved; // a tap opens what was saved
+            if (why.empty()) SayLater(*this);
             if (opened) Redraw();
         }
     }
@@ -313,36 +567,75 @@ void Drawer::CapPicked() {
     if (use == ShotOverlay::kRecord) return RecStart(Picked(r, model));
     if (r.act == ShotOverlay::kActScroll) return ScrollStart(r);
     if (r.pic.Empty()) return;
-    if (r.act == ShotOverlay::kActText) return ReadText(std::move(r.pic));
+    if (r.act == ShotOverlay::kActText) return BlackOut(r.pic, r.marks), ReadText(std::move(r.pic));
+    capMarks = std::move(r.marks);
     ShotDone(std::move(r.pic), r.mon, r.act);
 }
 
-void Drawer::ShotDone(sys::grab::Picture pic, HMONITOR mon, int act, bool longShot) {
+void Drawer::ShotDone(sys::grab::Picture pic, HMONITOR mon, int act, bool longShot) { // nothing here waits: the worker encodes, and the notice comes once it's true
+    const shot::Marks marks = std::exchange(capMarks, {});
     int fmt = (std::clamp)(model.capFormat, 0, 2);
-    bool keep = act == ShotOverlay::kActKeep;
-    bool save = model.capSave || act == ShotOverlay::kActSave || keep; // asked for by name: done whatever the settings say
-    bool copy = model.capCopy || act == ShotOverlay::kActCopy || keep; // enter and the copy button always copy
-    std::wstring path;
+    if (fmt == sys::grab::kJxr && !marks.empty()) fmt = sys::grab::kPng; // marks are drawn on what the eye saw, not into the hdr: a png, as the editor makes
+    const bool keep = act == ShotOverlay::kActKeep;
+    const bool edit = act == ShotOverlay::kActEdit || (model.capEdit && !keep);
+    const bool save = model.capSave || act == ShotOverlay::kActSave || keep; // asked for by name: done whatever the settings say
+    const bool copy = model.capCopy || act == ShotOverlay::kActCopy || keep; // enter and the copy button always copy
+    const std::wstring what = longShot ? L"Long screenshot" : L"Screenshot";
+    const auto whole = std::make_shared<sys::grab::Picture>(std::move(pic));
+    const auto failed = std::make_shared<std::wstring>(); // why the editor couldn't open
+    const auto p = std::make_shared<Parcel>();
+    p->pic = whole, p->marks = marks, p->copy = copy, p->format = fmt, p->quality = model.capQuality;
+    if (!marks.empty()) p->type = shot::UiType();
     if (save) {
-        std::wstring dir = Model::ShotFolder();
-        if (!dir.empty()) {
-            path = FreeName(dir, (longShot ? L"Long screenshot " : L"Screenshot ") + Stamp(), kShotExt[fmt]);
-            if (!sys::grab::Save(pic, path, fmt, model.capQuality)) path.clear();
-        }
+        const std::wstring dir = Model::ShotFolder();
+        if (!dir.empty()) p->path = FreeName(dir, what + L" " + Stamp(), kShotExt[fmt]);
     }
-    bool copied = copy && sys::grab::Copy(hwnd, pic);
-    ++model.capEpoch;
-    if (act == ShotOverlay::kActEdit || (model.capEdit && !keep)) {
-        shotEdit = std::make_unique<ShotEditor>(mon, std::move(pic), fmt == sys::grab::kJxr ? std::wstring() : path, fmt == sys::grab::kJpg ? fmt : sys::grab::kPng,
-                                                model.capQuality); // a jxr keeps its hdr: the edit is saved as a new png
-        if (!shotEdit->Ok()) shotEdit.reset();
-        SyncDesk(); // the editor has the screen, or the pill comes back
+    p->done = [this, what, save, edit, failed, shown = edit ? whole : nullptr](const Parcel& d) {
+        std::erase(capWriting, d.path);
+        if (shown) std::vector<uint16_t>().swap(shown->hdr); // only the file wanted it, and the editor keeps the rest
+        ++model.capEpoch; // the page lists what's in the folder now
+        if (opened) Redraw();
+        if (!failed->empty()) {
+            Peek(L"The editor couldn't open", (d.saved ? L"The picture is saved. " : d.copied ? L"The picture is copied. " : L"") + *failed, glyph::Close, Model::kPgCapture);
+            return;
+        }
+        const bool noFile = save && !d.saved, noCopy = d.copy && !d.copied;
+        if (edit && !noFile && !noCopy) return; // the picture is in front of them
+        std::wstring title = what + (d.copied ? L" copied" : d.saved ? L" saved" : L" not saved");
+        std::wstring detail = d.copied && d.saved ? L"Saved too  ·  tap to edit" : d.copied ? L"Paste it anywhere" : L"Tap to edit";
+        if (noFile && d.copied) title = what + L" copied, not saved", detail = L"The file couldn't be written to its folder";
+        else if (noFile) detail = L"The file couldn't be written to its folder";
+        else if (noCopy) detail = d.saved ? L"Another app is holding the clipboard  ·  tap to edit" : L"It couldn't be copied";
+        if (shotPick || shotEdit) { // a capture has the screen: only what went wrong is worth saying after it
+            if (noFile || noCopy) capLater = {title, detail};
+            return;
+        }
+        if (Peek(title, detail, glyph::Image, Model::kPgCapture, d.saved ? d.path : std::wstring()) && d.saved) peekShot = d.path;
+    };
+    const bool sent = (copy || !p->path.empty()) && outbox.Send(p); // first: they can paste it while the editor is still opening
+    if (sent && !p->path.empty()) capWriting.push_back(p->path);
+    if (!edit) {
+        if (!sent) p->done(*p);
         return;
     }
-    std::wstring what = longShot ? L"Long screenshot" : L"Screenshot";
-    std::wstring title = what + (copied ? L" copied" : path.empty() ? L" not saved" : L" saved");
-    std::wstring detail = path.empty() ? (copied ? L"Paste it anywhere" : L"Turn on saving or copying on the Capture page") : copied ? L"Saved too  ·  tap to edit" : L"Tap to edit";
-    if (Peek(title, detail, glyph::Image, Model::kPgCapture, path)) peekShot = path;
+    const std::wstring path = fmt == sys::grab::kJxr ? std::wstring() : p->path; // a jxr keeps its hdr: the edit is saved as a new png
+    bool isOpen = false;
+    try {
+        if (!sent) std::vector<uint16_t>().swap(whole->hdr); // no file wants it, and nobody will let it go later
+        shotEdit = std::make_unique<ShotEditor>(mon, whole, path, fmt == sys::grab::kJpg ? fmt : sys::grab::kPng, model.capQuality, marks);
+        isOpen = shotEdit->Ok();
+        if (!isOpen) *failed = shotEdit->Why();
+    } catch (const std::bad_alloc&) {
+        *failed = L"There isn't enough memory for one this big";
+    }
+    if (!isOpen) {
+        if (!sent) p->copy = true, p->path.clear(); // it's nowhere else: not lost with the editor
+        shotEdit.reset();
+        if (!sent && !outbox.Send(p)) p->done(*p);
+    } else if (save && !sent && p->path.empty()) {
+        capLater = {what + L" not saved", L"Its folder couldn't be found"}; // said when the editor goes
+    }
+    SyncDesk(); // the editor has the screen, or the pill comes back
 }
 
 void Drawer::ScrollStart(const ShotOverlay::Pick& r) {
@@ -392,6 +685,11 @@ void Drawer::TextDone(std::wstring* raw) {
 
 void Drawer::OpenShot(const std::wstring& path) {
     if (shotPick || shotEdit) return;
+    auto no = [&](const std::wstring& detail) { // said on the island: the panel may be the one asking, and it only shows its own pages
+        if (opened) Close();
+        Peek(L"The picture couldn't open", detail, glyph::Close, Model::kPgCapture);
+    };
+    constexpr wchar_t kUnread[] = L"Windows couldn't read that file", kNoRoom[] = L"There isn't enough memory for one this big";
     sys::grab::Picture pic;
     ComPtr<IWICImagingFactory> f;
     ComPtr<IWICBitmapDecoder> dec;
@@ -400,17 +698,27 @@ void Drawer::OpenShot(const std::wstring& path) {
     if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&f))) ||
         FAILED(f->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &dec)) || FAILED(dec->GetFrame(0, &fr)) ||
         FAILED(f->CreateFormatConverter(&conv)) || FAILED(conv->Initialize(fr.Get(), GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom)))
-        return;
-    conv->GetSize(&pic.w, &pic.h);
-    pic.px.resize((size_t)pic.w * pic.h * 4);
-    if (FAILED(conv->CopyPixels(nullptr, pic.w * 4, (UINT)pic.px.size(), pic.px.data()))) return;
+        return no(kUnread);
+    if (FAILED(conv->GetSize(&pic.w, &pic.h)) || !pic.w || !pic.h) return no(kUnread);
+    const uint64_t bytes = (uint64_t)pic.w * pic.h * 4;
+    if (bytes > UINT_MAX) return no(kNoRoom); // more than one read can hand over
+    try {
+        pic.px.resize((size_t)bytes);
+    } catch (const std::bad_alloc&) {
+        return no(kNoRoom);
+    }
+    if (FAILED(conv->CopyPixels(nullptr, pic.w * 4, (UINT)bytes, pic.px.data()))) return no(kUnread);
     size_t dot = path.find_last_of(L'.');
     std::wstring ext = dot == std::wstring::npos ? L"" : path.substr(dot);
     int fmt = _wcsicmp(ext.c_str(), L".jpg") == 0 || _wcsicmp(ext.c_str(), L".jpeg") == 0 ? sys::grab::kJpg : sys::grab::kPng;
     bool keep = fmt == sys::grab::kJpg || _wcsicmp(ext.c_str(), L".png") == 0; // a jxr is edited into a png beside it: its own file keeps the hdr
     if (opened) Close();
     shotEdit = std::make_unique<ShotEditor>(MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY), std::move(pic), keep ? path : L"", fmt, model.capQuality);
-    if (!shotEdit->Ok()) return void(shotEdit.reset());
+    if (!shotEdit->Ok()) {
+        const std::wstring why = shotEdit->Why();
+        shotEdit.reset();
+        return no(why);
+    }
     Retract(); // the island and the long pill step aside while it's being edited
     SyncDesk();
 }

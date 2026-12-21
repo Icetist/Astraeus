@@ -126,14 +126,26 @@ DWRITE_TEXT_ALIGNMENT ToDw(Align a) {
 
 namespace gfx {
 
-ComPtr<ID2D1Bitmap> BakeBlur(ID2D1DeviceContext* ctx, ID2D1Bitmap1* source, float sigma) {
-    ComPtr<ID2D1Effect> blur;
+ComPtr<ID2D1Bitmap> BakeBlur(ID2D1DeviceContext* ctx, ID2D1Bitmap1* source, float sigma, float scale) {
+    ComPtr<ID2D1Effect> shrink, blur;
     ComPtr<ID2D1Bitmap1> out;
     ComPtr<ID2D1Image> was;
     D2D1_BITMAP_PROPERTIES1 bp = D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_TARGET,
         D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96, 96);
-    if (FAILED(ctx->CreateEffect(CLSID_D2D1GaussianBlur, &blur)) || FAILED(ctx->CreateBitmap(source->GetPixelSize(), nullptr, 0, bp, &out))) return nullptr;
-    blur->SetInput(0, source);
+    D2D1_SIZE_U px = source->GetPixelSize();
+    if (scale < 1) {
+        D2D1_SIZE_F dip = source->GetSize();
+        if (dip.width <= 0 || dip.height <= 0 || FAILED(ctx->CreateEffect(CLSID_D2D1Scale, &shrink))) return nullptr;
+        px = {(std::max)(1u, (UINT32)(px.width * scale + 0.5f)), (std::max)(1u, (UINT32)(px.height * scale + 0.5f))};
+        shrink->SetInput(0, source);
+        shrink->SetValue(D2D1_SCALE_PROP_SCALE, D2D1::Vector2F(px.width / dip.width, px.height / dip.height)); // dips at 96 are the copy's pixels, whatever dpi the source carries
+        shrink->SetValue(D2D1_SCALE_PROP_INTERPOLATION_MODE, D2D1_SCALE_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+        shrink->SetValue(D2D1_SCALE_PROP_BORDER_MODE, D2D1_BORDER_MODE_HARD); // as the blur's: soft edges would be smeared inward
+        sigma *= scale;
+    }
+    if (FAILED(ctx->CreateEffect(CLSID_D2D1GaussianBlur, &blur)) || FAILED(ctx->CreateBitmap(px, nullptr, 0, bp, &out))) return nullptr;
+    if (shrink) blur->SetInputEffect(0, shrink.Get());
+    else blur->SetInput(0, source);
     blur->SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, sigma);
     blur->SetValue(D2D1_GAUSSIANBLUR_PROP_BORDER_MODE, D2D1_BORDER_MODE_HARD); // no dark fade at edges
     float dx, dy;
@@ -467,6 +479,8 @@ constexpr uint32_t kRealTtl = 90; // frames a realization may sit unused: sparkl
 }
 
 ID2D1LinearGradientBrush* Canvas::Gradient(Color a, Color b, bool vertical, const D2D1_RECT_F& r) {
+    float m = (std::max)(a.a, b.a), op = 1; // a fade scales both alphas: kept as one opaque-most gradient and the brush's opacity, so a fading menu reuses one brush instead of a new gpu ramp per frame
+    if (m > 0.001f && m < 0.999f) a = a.Alpha(1 / m), b = b.Alpha(1 / m), op = m;
     uint64_t key = ColKey(a) | ColKey(b) << 32; // keyed by colors only, not rect
     key = Mix64(key, vertical ? 1 : 2);
     auto it = grads.find(key);
@@ -482,6 +496,7 @@ ID2D1LinearGradientBrush* Canvas::Gradient(Color a, Color b, bool vertical, cons
     }
     float sx = vertical ? 1 : Width(r), sy = vertical ? Height(r) : 1;
     it->second->SetTransform(D2D1::Matrix3x2F::Scale(sx, sy) * D2D1::Matrix3x2F::Translation(r.left, r.top)); // map unit gradient onto rect
+    it->second->SetOpacity(op); // always: the brush is shared, the last one to use it may have been mid fade
     return it->second.Get();
 }
 

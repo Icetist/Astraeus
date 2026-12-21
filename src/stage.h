@@ -166,6 +166,27 @@ private:
     int mode = 0; // the panel's appearance when the stage opened: 0 dark, 1 light, 2 glass, 3 custom
     bool LightRoom() const { return mode == 1 || (mode == 3 && theme::Luma(look.bg) >= 0.18f); }
     double nudgeAt = -10; // when [ or ] last moved the lyrics, for the little readout
+    int nudgeRun = 0; // what this run of presses has moved, while the readout's up
+    bool nudgeOut = false; // they move the output's delay, not the song's: picked on the readout, for as long as this output is on
+    int outSeen = 0; // the output that was picked for
+    double outAt = -10; // when the output was last looked at
+    void Nudge(int dir);
+    int NudgeBy(bool out, int ms); // what it really moved, within the limits
+    void NudgeFor(bool out); // this song or these headphones: what the run moved goes with the pick
+    bool NudgeAsks(); // a bluetooth output: the readout offers the two
+    float NudgeShown(double now);
+    D2D1_RECT_F NudgeBox();
+    void NudgePill(double now);
+    bool WordsUp() const { return role != kCover && (lyrMix > 0.5f || Shown() == kLyrics || (VinylClassic() && vinylLyr > 0.5f)); } // the scrolling words are on this screen
+    void Say(std::wstring words); // a key's word, with a number in it
+    void StepVolume(float by);
+    void SeekBy(double seconds, bool held);
+    bool Arrow(UINT vk, bool held); // the player's own arrows: volume, songs, and with shift the place in the song
+    bool OverCover() const; // the mouse is on the cover, and not on the words
+    double seekAt = -10, seekTo = 0; // the last step and where it went: the next goes on from there, however late the player reports it
+    std::wstring seekFor;
+    bool holding = false, locked = false; // the screen is kept on; nobody's looking: windows is locked
+    void HoldScreen(bool on);
     float shade = 0; // glass over a bright desktop: extra dark tint so white text reads
     Theme look, lookFrom, lookTo; // that appearance in the song's hue, crossfading from the last song's
     float lookT = 1;

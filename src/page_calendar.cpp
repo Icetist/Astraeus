@@ -1,11 +1,13 @@
 // A month at a glance, opened from the weather card: today big on the left with the weather, the month beside it.
 #include <algorithm>
 #include <cmath>
+#include <ctime>
 #include <cwchar>
 
 #include "anim.h"
 #include "glyphs.h"
 #include "page_sheet.h"
+#include "stageprefs.h"
 #include "theme.h"
 
 #include <shellapi.h>
@@ -219,24 +221,7 @@ void Forecast(PageCtx& p, const D2D1_RECT_F& list) { // the hours and days ahead
 namespace {
 
 // ---- the user's own calendars: the picked day's events, and what's connected ----
-constexpr float kRowH = 42, kHeadH = 40;
-
-SYSTEMTIME LocalOf(int64_t unix) {
-    ULARGE_INTEGER u;
-    u.QuadPart = (ULONGLONG)(unix + 11644473600LL) * 10000000ULL; // unix seconds to filetime
-    FILETIME ft{u.LowPart, u.HighPart};
-    SYSTEMTIME utc{}, loc{};
-    FileTimeToSystemTime(&ft, &utc);
-    SystemTimeToTzSpecificLocalTimeEx(nullptr, &utc, &loc);
-    return loc;
-}
-
-std::wstring TimeText(int64_t unix) { // "3:30 PM" or "15:30", as this pc tells time
-    SYSTEMTIME st = LocalOf(unix);
-    wchar_t buf[32] = {};
-    GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, TIME_NOSECONDS, &st, nullptr, buf, 32);
-    return buf;
-}
+constexpr float kRowH = 42, kRowGapH = 6, kHeadH = 40, kJoinW = 62;
 
 std::wstring HostOf(const std::wstring& url) { // which calendar it is, without the private part of its link
     size_t cal = url.find(L"/ical/");
@@ -274,45 +259,114 @@ void Agenda(PageCtx& p, const D2D1_RECT_F& list, int y, int mo, int d) { // the 
         m.CloseCal();
     }
     auto events = m.cals.Day(y, mo, d);
-    float ry = list.top + kHeadH + 4;
+    D2D1_RECT_F view = {list.left, list.top + kHeadH + 4, list.right, list.bottom};
     std::vector<int> due; // the to-dos due this day, read straight from the list: no copy to fall out of step
-    for (int i = 0, ymd = y * 10000 + mo * 100 + d; i < (int)m.todos.size(); ++i)
+    int ymd = y * 10000 + mo * 100 + d;
+    for (int i = 0; i < (int)m.todos.size(); ++i)
         if (m.todos[i].due == ymd) due.push_back(i);
     if (events.empty() && due.empty()) {
-        c.Text(m.cals.Busy() ? L"Syncing\u2026" : L"Nothing on this day", Rect(list.left + 4, ry, Width(list) - 8, 24), Weight::Light, 13, t.textDim);
+        c.Text(m.cals.Busy() ? L"Syncing\u2026" : L"Nothing on this day", Rect(list.left + 4, view.top, Width(list) - 8, 24), Weight::Light, 13, t.textDim);
         return;
     }
+    static float target = 0;
+    static int shownDay = 0;
+    if (shownDay != ymd) shownDay = ymd, target = 0; // another day starts at its top
+    float content = (due.size() + events.size()) * kRowH - kRowGapH, off = Scroll(ui, "cal.ag.scroll", target, view, content);
+    bool reach = Inside(view, ui.In().mouse) || ui.Keyed(); // a row half out of view lies under the header: only what shows takes a click
+    c.PushClip(view);
+    float ry = view.top - off;
+    auto seen = [&] { return ry + kRowH >= view.top && ry <= view.bottom; }; // the rest isn't drawn, and the keyboard scrolls on to it
     for (int i : due) { // a to-do: tick it off here too
-        if (ry + kRowH > list.bottom) break;
-        auto& todo = m.todos[i];
-        D2D1_RECT_F row = Rect(list.left, ry, Width(list), kRowH - 6);
-        Ui::Hit h = ui.Button(Ui::Id("cal.ag.todo", i), row);
-        c.Fill(row, 12, t.text.Alpha(h.hover ? 0.07f : 0.04f));
-        c.Icon(todo.done ? glyph::BoxOn : glyph::Box, {row.left + 20, (row.top + row.bottom) / 2}, 18, todo.done ? t.accentHi : t.textDim, todo.done);
-        c.Text(todo.text, Rect(row.left + 38, row.top + 3, Width(row) - 46, 18), Weight::Medium, 13, todo.done ? t.textLow : t.text);
-        c.Text(todo.done ? L"To-do, done" : L"To-do", Rect(row.left + 38, row.top + 19, Width(row) - 46, 16), Weight::Light, 11.5f, t.accentHi);
-        if (h.clicked) todo.done = !todo.done, m.SaveTodos();
+        if (seen()) {
+            auto& todo = m.todos[i];
+            D2D1_RECT_F row = Rect(list.left, ry, Width(list), kRowH - kRowGapH);
+            Ui::Hit h = reach ? ui.Button(Ui::Id("cal.ag.todo", i), row) : Ui::Hit{};
+            if (reach) ui.Mark(Ui::Role::Toggle, todo.done), ui.Name(todo.text);
+            c.Fill(row, 12, t.text.Alpha(h.hover ? 0.07f : 0.04f));
+            c.Icon(todo.done ? glyph::BoxOn : glyph::Box, {row.left + 20, (row.top + row.bottom) / 2}, 18, todo.done ? t.accentHi : t.textDim, todo.done);
+            c.Text(todo.text, Rect(row.left + 38, row.top + 3, Width(row) - 46, 18), Weight::Medium, 13, todo.done ? t.textLow : t.text);
+            c.Text(todo.done ? L"To-do, done" : L"To-do", Rect(row.left + 38, row.top + 19, Width(row) - 46, 16), Weight::Light, 11.5f, t.accentHi);
+            if (h.clicked) todo.done = !todo.done, m.SaveTodos();
+        }
         ry += kRowH;
     }
-    if (events.empty()) return;
-    size_t fit = (size_t)(std::max)(1.0f, (list.bottom - ry) / kRowH);
-    for (size_t i = 0; i < events.size() && i < fit; ++i, ry += kRowH) {
+    int64_t now = std::time(nullptr);
+    for (size_t i = 0; i < events.size(); ++i, ry += kRowH) {
+        if (!seen()) continue;
         const auto& e = events[i];
-        D2D1_RECT_F row = Rect(list.left, ry, Width(list), kRowH - 6);
+        D2D1_RECT_F row = Rect(list.left, ry, Width(list), kRowH - kRowGapH);
+        float cy = (row.top + row.bottom) / 2, right = row.right - 8;
+        std::wstring title = e.title.empty() ? L"(No title)" : e.title, when = e.allDay ? L"All day" : sys::cal::TimeText(e.start) + L" \u2013 " + sys::cal::TimeText(e.end);
+        bool over = sys::cal::EndOf(e) <= now;
+        if (ui.Keyed()) ui.Button(Ui::Id("cal.ag.row", (int)i), row), ui.Name(title, when); // a stop for the keyboard and a reader: the list scrolls along with it
         c.Fill(row, 12, t.text.Alpha(0.04f));
-        c.Fill(Rect(row.left + 8, row.top + 9, 3, Height(row) - 18), 1.5f, t.accent);
-        if (i + 1 == fit && events.size() > fit) { // the last row that fits says how many more
-            c.Text(L"+" + std::to_wstring(events.size() - i) + L" more", Rect(row.left + 20, row.top, Width(row) - 28, Height(row)), Weight::Medium, 12.5f, t.textDim);
-            break;
+        c.Fill(Rect(row.left + 8, row.top + 9, 3, Height(row) - 18), 1.5f, t.accent.Alpha(over ? 0.4f : 1.0f));
+        if (sys::cal::HasMine(e.start, e.title)) { // added here, not from a linked calendar: it can go from here too
+            if (w::IconBtn(ui, t, Ui::Id("cal.ag.rm", (int)i), {row.right - 20, cy}, 28, glyph::Delete, 17, reach)) sys::cal::RemoveMine(e.start, e.title);
+            if (reach) ui.Name(L"Remove " + title);
+            right -= 32;
+        } else if (!e.link.empty() && !over) { // the way into its call, lit once it's about to start
+            bool open = e.allDay || e.start - sys::cal::kJoinLead <= now;
+            if (Act(ui, t, Ui::Id("cal.ag.join", (int)i), Rect(right - kJoinW, cy - 13, kJoinW, 26), L"Join", open, false, reach)) {
+                sys::OpenUri(e.link.c_str());
+                m.CloseCal();
+            }
+            if (reach) ui.Name(L"Join " + title);
+            right -= kJoinW;
         }
-        std::wstring when = e.allDay ? L"All day" : TimeText(e.start) + L" \u2013 " + TimeText(e.end);
-        bool isMine = sys::cal::HasMine(e.start, e.title); // added here, not from a linked calendar: it can go from here too
-        float textW = Width(row) - (isMine ? 60.0f : 28.0f);
-        c.Text(e.title.empty() ? std::wstring(L"(No title)") : e.title, Rect(row.left + 20, row.top + 3, textW, 18), Weight::Medium, 13, t.text);
-        c.Text(e.where.empty() ? when : when + L"  \u00B7  " + e.where, Rect(row.left + 20, row.top + 19, textW, 16), Weight::Light, 11.5f, t.accentHi);
-        if (isMine && w::IconBtn(ui, t, Ui::Id("cal.ag.rm", (int)i), {row.right - 20, (row.top + row.bottom) / 2}, 28, glyph::Delete, 17))
-            sys::cal::RemoveMine(e.start, e.title);
+        float textW = right - 8 - (row.left + 20);
+        c.Text(title, Rect(row.left + 20, row.top + 3, textW, 18), Weight::Medium, 13, over ? t.textDim : t.text);
+        bool place = !e.where.empty() && e.where.find(L"://") == std::wstring::npos; // a place, not the link again
+        c.Text(place ? when + L"  \u00B7  " + e.where : when, Rect(row.left + 20, row.top + 19, textW, 16), Weight::Light, 11.5f, over ? t.textDim : t.accentHi);
     }
+    c.PopClip();
+    Fades(c, t, view, off, content);
+}
+
+int HeldKey() { // the key down now, modifiers and mouse buttons aside; 0 none
+    for (int vk = VK_BACK; vk < 0xFF; ++vk) {
+        bool modifier = (vk >= VK_SHIFT && vk <= VK_MENU) || (vk >= VK_LSHIFT && vk <= VK_RMENU) || vk == VK_LWIN || vk == VK_RWIN;
+        if (!modifier && GetAsyncKeyState(vk) < 0) return vk;
+    }
+    return 0;
+}
+
+void JoinKey(PageCtx& p, const D2D1_RECT_F& r) { // the shortcut into a call: click, then press it. esc keeps the old one, backspace clears it
+    constexpr float kChipW = 128;
+    Ui& ui = p.ui;
+    const Theme& t = p.shell;
+    Model& m = p.m;
+    static bool ready = false, refused = false, front = false;
+    static int pressed = 0;
+    D2D1_RECT_F chip = {r.right - kChipW, r.top, r.right, r.bottom};
+    std::wstring shown = m.joinPicking ? L"Press the keys\u2026" : (m.joinKey & 0xFF) ? StagePrefs::Name((UINT)m.joinKey) : L"None";
+    const wchar_t* says = m.joinPicking && refused ? L"Ctrl or Alt with a key, or an F key" : !m.joinPicking && m.joinKeyClash ? L"Another app holds that shortcut" : L"Join the current or next call";
+    ui.C().Text(says, {r.left + 4, r.top, chip.left - 8, r.bottom}, Weight::Medium, 12, t.text);
+    bool hit = w::Chip(ui, t, Ui::Id("cal.ln.key"), chip, shown, m.joinPicking);
+    ui.Name(L"Shortcut to join the current or next call", shown);
+    if (hit) m.PickJoinKey(!m.joinPicking), ready = refused = front = false, pressed = 0;
+    else if (m.joinPicking && ui.In().pressed && !Inside(chip, ui.In().mouse)) m.PickJoinKey(false); // clicked away: the key stays as it was
+    if (!m.joinPicking) return;
+    if (GetForegroundWindow() == m.notify) front = true;
+    else if (front) return m.PickJoinKey(false); // they went to another app: what's typed there is never read
+    ui.Wake(); // looked at every frame, only while it waits
+    int vk = HeldKey();
+    if (!ready) { // the enter that pressed the chip is let go first
+        ready = vk == 0;
+        return;
+    }
+    if (vk) {
+        auto held = [](int key, UINT bit) { return GetAsyncKeyState(key) < 0 ? (int)bit : 0; };
+        if (!pressed) pressed = vk | held(VK_CONTROL, StagePrefs::kCtrl) | held(VK_MENU, StagePrefs::kAlt) | held(VK_SHIFT, StagePrefs::kShift);
+        return;
+    }
+    if (!pressed) return; // taken as it's let go: its press has passed through the panel by then, and closes nothing
+    int combo = pressed, key = combo & 0xFF;
+    pressed = 0;
+    if (key == VK_ESCAPE) m.PickJoinKey(false);
+    else if (key == VK_BACK) m.SetJoinKey(0);
+    else if (!(combo & (int)(StagePrefs::kCtrl | StagePrefs::kAlt)) && !(key >= VK_F1 && key <= VK_F24)) refused = true; // held everywhere: never a key that's typed
+    else m.SetJoinKey(combo);
 }
 
 void Links(PageCtx& p, const D2D1_RECT_F& list) { // what's connected: remove one, or connect another
@@ -328,7 +382,7 @@ void Links(PageCtx& p, const D2D1_RECT_F& list) { // what's connected: remove on
         c.Text(L"None connected yet", Rect(list.left + 4, ry, Width(list) - 8, 22), Weight::Light, 13, t.textDim);
         ry += 30;
     }
-    for (size_t i = 0; i < links.size() && ry + kRowH < list.bottom - 40; ++i, ry += kRowH) {
+    for (size_t i = 0; i < links.size() && ry + kRowH < list.bottom - 72; ++i, ry += kRowH) {
         D2D1_RECT_F row = Rect(list.left, ry, Width(list), kRowH - 6);
         c.Fill(row, 12, t.text.Alpha(0.04f));
         c.Text(links[i].name, Rect(row.left + 14, row.top + 3, Width(row) - 60, 18), Weight::Medium, 13, t.text);
@@ -336,6 +390,7 @@ void Links(PageCtx& p, const D2D1_RECT_F& list) { // what's connected: remove on
         if (w::IconBtn(ui, t, Ui::Id("cal.ln.rm", (int)i), {row.right - 20, (row.top + row.bottom) / 2}, 28, glyph::Delete, 17))
             m.cals.Remove(i, m.notify, WM_APP_CAL); // gone from this app and halobar alike
     }
+    JoinKey(p, Rect(list.left, list.bottom - 66, Width(list), 26));
     float by = list.bottom - 30, bw = (Width(list) - 10) / 2;
     if (m.calWaiting) {
         c.Text(L"Copy a calendar link: it connects on its own", Rect(list.left + 4, by, Width(list) - 90, 24), Weight::Medium, 12, t.text);
@@ -374,6 +429,7 @@ void DrawCalendar(PageCtx& p, float k) {
     if (m.calLinks || m.calAgenda) { // the connected calendars, or the day's events, in the month's place
         if (m.calLinks) Links(p, frame.list);
         else Agenda(p, frame.list, sy, sm, sd);
+        if (m.joinPicking && !m.calLinks) m.PickJoinKey(false); // left by the back arrow or a link that came in
         if (ui.RClick(s)) (m.calLinks ? m.calLinks : m.calAgenda) = false; // right click steps back
         End(p, frame);
         return;

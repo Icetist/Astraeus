@@ -6,6 +6,8 @@
 #include <shobjidl.h>
 
 #include <algorithm>
+#include <atomic>
+#include <cstdio>
 #include <ctime>
 #include <iterator>
 #include <map>
@@ -38,6 +40,31 @@ std::map<std::wstring, Fail> failedAt; // by game id
 int failRun = 0, pauseUntil = 0, pauseWait = 0; // failures in a row; nothing asked before this second
 constexpr wchar_t kMarkedVal[] = L"GamesMarked", kIgnoredVal[] = L"GamesIgnored";
 constexpr const wchar_t* kJava[] = {L"\\javaw.exe", L"\\java.exe"};
+constexpr DWORD kGatherMs = 5000; // a launcher writes a new game down in several steps: one scan takes them all
+constexpr DWORD kWatchGapMs = 30000; // a download renames its files again and again: one scan per this at most
+constexpr DWORD kBusyRetryMs = 1000; // a scan asked for on the page is running: the watcher's waits its turn
+constexpr DWORD kWatchWhat = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME; // a manifest or a game's folder coming or going, not every write inside
+constexpr wchar_t kWinGamesKey[] = L"System\\GameConfigStore\\Children"; // windows' own list of what it took for games
+constexpr int kAskSec = 20; // filling its screen this long, an unknown program is asked about
+constexpr size_t kAskedCap = 256; // programs asked about, oldest forgotten
+constexpr wchar_t kAskedVal[] = L"GamesAsked";
+
+void Say(const wchar_t* step, HRESULT hr) { // a step that failed and was passed over: left in the debug output, never silent
+    wchar_t line[200];
+    swprintf_s(line, L"[games] %s failed (0x%08lX)\n", step, (unsigned long)hr);
+    OutputDebugStringW(line);
+}
+
+bool Fills(HWND w) { // covers its whole screen the way a game does: no caption, not merely maximised under a hidden taskbar
+    if (!w || !IsWindowVisible(w) || IsIconic(w) || IsZoomed(w)) return false;
+    if ((GetWindowLongW(w, GWL_STYLE) & WS_CAPTION) == WS_CAPTION) return false;
+    RECT r{};
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    HMONITOR mon = MonitorFromWindow(w, MONITOR_DEFAULTTONULL);
+    if (!mon || !GetWindowRect(w, &r) || !GetMonitorInfoW(mon, &mi)) return false;
+    return r.left <= mi.rcMonitor.left && r.top <= mi.rcMonitor.top && r.right >= mi.rcMonitor.right && r.bottom >= mi.rcMonitor.bottom;
+}
 
 std::wstring HistoryPath() {
     std::wstring dir = shelfio::Dir();
@@ -87,15 +114,14 @@ int64_t MidnightToday() { // local time
     return (int64_t)mktime(&local);
 }
 
-bool AnyWindowOf(const std::wstring& exe) { // a window of its own still open by that program
-    struct Ask { const std::wstring* exe; bool found; DWORD lastPid; bool lastHit; } ask{&exe, false, 0, false};
+HWND AnyWindowOf(const std::wstring& exe) { // a window of its own still open by that program, null when none
+    struct Ask { const std::wstring* exe; HWND found; DWORD lastPid; bool lastHit; } ask{&exe, nullptr, 0, false};
     EnumWindows([](HWND w, LPARAM lp) -> BOOL {
         Ask& a = *reinterpret_cast<Ask*>(lp);
         if (!IsWindowVisible(w) || GetWindow(w, GW_OWNER) || (GetWindowLongW(w, GWL_EXSTYLE) & WS_EX_TOOLWINDOW)) return TRUE;
-        DWORD pid = 0;
-        GetWindowThreadProcessId(w, &pid);
+        DWORD pid = sys::games::WindowPid(w);
         if (pid != a.lastPid) a.lastPid = pid, a.lastHit = sys::games::Lower(sys::games::ExeOf(pid)) == *a.exe;
-        a.found = a.lastHit;
+        if (a.lastHit) a.found = w;
         return !a.found;
     }, reinterpret_cast<LPARAM>(&ask));
     return ask.found;
@@ -121,11 +147,25 @@ struct GameLog::Shared {
     };
     std::vector<Ask> asks, answers; // covers to look for, and what came back
     bool asking = false;
+    std::atomic<bool> on{false}, playing{false}; // detection is on, a session goes on: the watcher scans only when on and not playing
+    HANDLE wake = nullptr; // set when a scan held back may run now
+    Shared() = default;
+    Shared(const Shared&) = delete;
+    Shared& operator=(const Shared&) = delete;
+    ~Shared() {
+        if (wake) CloseHandle(wake);
+    }
 };
+
+GameLog::~GameLog() { Release(); }
 
 void GameLog::Start(HWND to, UINT libraryMsg) {
     notify = to, msg = libraryMsg;
     shared = std::make_shared<Shared>();
+    shared->wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!shared->wake) Say(L"making the library watch's wake event", HRESULT_FROM_WIN32(GetLastError()));
+    for (const auto& line : Split(sys::ReadText(kAskedVal), L'\n'))
+        if (!line.empty()) asked.push_back(line);
     for (const auto& line : Split(sys::ReadText(kMarkedVal), L'\n'))
         if (!line.empty()) marked.push_back(line);
     for (const auto& line : Split(sys::ReadText(kIgnoredVal), L'\n'))
@@ -275,15 +315,95 @@ void GameLog::Rescan() {
         shared->busy = true;
     }
     scanAt = sinceStart;
-    std::thread([s = shared, to = notify, m = msg] { // holds the shared part: astraeus closing mid-scan leaves it nothing to write into
-        std::vector<Game> found = sys::games::Scan();
+    std::thread([s = shared, to = notify, m = msg] { Deliver(*s, sys::games::Scan(), to, m); }).detach(); // holds the shared part: astraeus closing mid-scan leaves it nothing to write into
+}
+
+void GameLog::Deliver(Shared& s, std::vector<Game> found, HWND to, UINT m) {
+    {
+        std::lock_guard<std::mutex> lock(s.mu);
+        s.result = std::move(found);
+        s.busy = false, s.fresh = true;
+    }
+    PostMessageW(to, m, 0, 0);
+}
+
+void GameLog::Watch(std::shared_ptr<Shared> s, HWND to, UINT m) { // sleeps in the kernel until a launcher writes: no polling, nothing while a game is played
+    if (!s->wake) return;
+    HKEY key = nullptr;
+    if (LSTATUS st = RegOpenKeyExW(HKEY_CURRENT_USER, kWinGamesKey, 0, KEY_NOTIFY, &key); st != ERROR_SUCCESS) {
+        key = nullptr;
+        if (st != ERROR_FILE_NOT_FOUND) Say(L"opening windows' game list to watch", HRESULT_FROM_WIN32(st)); // none yet: nothing was ever taken for a game
+    }
+    HANDLE keyEv = key ? CreateEventW(nullptr, FALSE, FALSE, nullptr) : nullptr;
+    if (key && !keyEv) Say(L"making the game list's event", HRESULT_FROM_WIN32(GetLastError()));
+    bool arm = keyEv != nullptr;
+    std::vector<HANDLE> dirs;
+    auto open = [&dirs] {
+        for (HANDLE d : dirs) FindCloseChangeNotification(d);
+        dirs.clear();
+        for (const std::wstring& dir : sys::games::Watched()) {
+            HANDLE h = FindFirstChangeNotificationW(dir.c_str(), FALSE, kWatchWhat);
+            if (h == INVALID_HANDLE_VALUE) Say(L"watching a launcher's folder", HRESULT_FROM_WIN32(GetLastError()));
+            else dirs.push_back(h);
+        }
+    };
+    open();
+    bool pending = false;
+    ULONGLONG due = 0, lastScan = 0;
+    for (;;) {
+        if (arm) { // once per change: windows signals the event a single time
+            arm = false;
+            if (LSTATUS st = RegNotifyChangeKeyValue(key, FALSE, REG_NOTIFY_CHANGE_NAME, keyEv, TRUE); st != ERROR_SUCCESS) {
+                Say(L"watching windows' game list", HRESULT_FROM_WIN32(st));
+                CloseHandle(keyEv), keyEv = nullptr;
+            }
+        }
+        HANDLE h[MAXIMUM_WAIT_OBJECTS];
+        DWORD n = 0;
+        h[n++] = s->wake;
+        const DWORD keyAt = keyEv ? n : MAXDWORD;
+        if (keyEv) h[n++] = keyEv;
+        const DWORD dirAt = n;
+        for (HANDLE d : dirs)
+            if (n < MAXIMUM_WAIT_OBJECTS) h[n++] = d;
+        const bool may = s->on && !s->playing;
+        DWORD wait = INFINITE;
+        if (pending && may) {
+            const ULONGLONG t = GetTickCount64();
+            wait = due > t ? (DWORD)(due - t) : 0;
+        }
+        const DWORD r = WaitForMultipleObjects(n, h, FALSE, wait);
+        const ULONGLONG t = GetTickCount64();
+        if (r == WAIT_FAILED) {
+            Say(L"waiting on the launchers' folders", HRESULT_FROM_WIN32(GetLastError()));
+            break;
+        }
+        if (r > WAIT_OBJECT_0 && r < WAIT_OBJECT_0 + n) { // a change; the wake only looks again
+            const DWORD i = r - WAIT_OBJECT_0;
+            if (i == keyAt) arm = true;
+            else if (i >= dirAt && !FindNextChangeNotification(h[i])) {
+                Say(L"watching a launcher's folder again", HRESULT_FROM_WIN32(GetLastError()));
+                FindCloseChangeNotification(h[i]);
+                dirs.erase(dirs.begin() + (ptrdiff_t)(i - dirAt));
+            }
+            if (!pending) pending = true, due = (std::max)(t + kGatherMs, lastScan + kWatchGapMs);
+        }
+        if (!pending || !s->on || s->playing || t < due) continue;
         {
             std::lock_guard<std::mutex> lock(s->mu);
-            s->result = std::move(found);
-            s->busy = false, s->fresh = true;
+            if (s->busy) {
+                due = t + kBusyRetryMs;
+                continue;
+            }
+            s->busy = true;
         }
-        PostMessageW(to, m, 0, 0);
-    }).detach();
+        Deliver(*s, sys::games::Scan(), to, m);
+        pending = false, lastScan = GetTickCount64();
+        open(); // a library added or a games folder made: watched from now on
+    }
+    for (HANDLE d : dirs) FindCloseChangeNotification(d);
+    if (keyEv) CloseHandle(keyEv);
+    if (key) RegCloseKey(key);
 }
 
 bool GameLog::Scanning() const {
@@ -308,8 +428,11 @@ void GameLog::Compose() {
     for (const Game& g : scanned)
         if (!ignored.count(g.id)) lib.push_back(g);
     for (const auto& exe : marked) {
-        Game g = sys::games::Marked(exe);
-        if (!ignored.count(g.id) && GetFileAttributesW(exe.c_str()) != INVALID_FILE_ATTRIBUTES) lib.push_back(std::move(g));
+        std::wstring at = GetFileAttributesW(exe.c_str()) != INVALID_FILE_ATTRIBUTES ? exe : sys::games::NewVersion(exe); // updated into a new version's folder: followed there
+        if (at.empty() || ignored.count(L"exe:" + exe)) continue;
+        Game g = sys::games::Marked(at);
+        g.id = L"exe:" + exe; // its id stays the path it was marked by: its time, name and cover carry over
+        lib.push_back(std::move(g));
     }
     for (Game& g : lib) {
         Dress(g);
@@ -333,8 +456,7 @@ void GameLog::Compose() {
 }
 
 bool GameLog::Resolve(HWND w, Game& out, std::wstring& exe) {
-    DWORD pid = 0;
-    GetWindowThreadProcessId(w, &pid);
+    DWORD pid = sys::games::WindowPid(w); // a store game's frame: the game inside it
     if (!pid || pid == GetCurrentProcessId()) return false;
     exe = sys::games::Lower(sys::games::ExeOf(pid));
     if (exe.empty()) return false;
@@ -353,12 +475,20 @@ bool GameLog::Resolve(HWND w, Game& out, std::wstring& exe) {
     return true;
 }
 
-int GameLog::Tick(bool detect) {
+int GameLog::Tick(bool detect, bool ask) {
     ++sinceStart;
-    if (sinceStart == kFirstScanSec) Rescan();
+    if (shared && shared->on != detect) {
+        shared->on = detect;
+        if (detect && shared->wake) SetEvent(shared->wake); // a change seen while off is scanned now
+    }
     if (!detect) {
         EndNow();
         return kNone;
+    }
+    if (sinceStart >= kFirstScanSec && scanAt < kFirstScanSec) Rescan(); // the first scan waits for games to be on: off, no launcher's folder is read. the page may have asked earlier; covers are only fetched from here on
+    if (sinceStart >= kFirstScanSec && !watching && shared) { // from then on a new game is found as it's installed
+        watching = true;
+        std::thread(Watch, shared, notify, msg).detach();
     }
     HWND fg = GetForegroundWindow();
     Game g;
@@ -366,11 +496,12 @@ int GameLog::Tick(bool detect) {
     bool fresh = false;
     if (fg != lastFg) {
         lastFg = fg;
-        fgId.clear();
+        fgId.clear(), fgExe.clear(), fullFor = 0;
         if (fg && Resolve(fg, g, exe)) fgId = g.id, fresh = true;
+        else fgExe = exe;
     }
     if (!playing) {
-        if (fgId.empty()) return kNone;
+        if (fgId.empty()) return Ask(fg, ask) ? kAsk : kNone;
         if (!fresh) { // in front since before: asked again next second, with its window
             lastFg = nullptr;
             return kNone;
@@ -382,7 +513,7 @@ int GameLog::Tick(bool detect) {
     if (fgId == now.id) {
         ++now.focus;
         gone = 0, otherFor = 0;
-        if (fresh) nowWin = fg; // the starter's window gave way to the game's
+        if (fresh) nowWin = fg, Hold(fg); // the starter's window gave way to the game's
         return kNone;
     }
     otherFor = fgId.empty() ? 0 : otherFor + 1;
@@ -403,6 +534,8 @@ void GameLog::Begin(const Game& g, const std::wstring& exe, HWND w) {
     now.id = g.id, now.name = g.name, now.exe = exe, now.cover = g.cover, now.source = g.source;
     now.start = (int64_t)time(nullptr);
     playing = true, gone = 0, otherFor = 0, nowWin = w;
+    if (shared) shared->playing = true; // no library scan while it's played
+    Hold(w);
     if (g.source == sys::games::kMarked && w) { // picked from its file: the first time it runs, it's called what its window is called
         auto named = art.find(g.id);
         wchar_t title[256] = {};
@@ -413,10 +546,19 @@ void GameLog::Begin(const Game& g, const std::wstring& exe, HWND w) {
     }
 }
 
-void GameLog::End() {
+void GameLog::Leave() {
     playing = false;
     nowWin = nullptr;
     lastFg = nullptr; // another game in front now starts its own session
+    Release();
+    if (shared) {
+        shared->playing = false;
+        if (shared->wake) SetEvent(shared->wake); // a change held back while it was played is scanned now
+    }
+}
+
+void GameLog::End() {
+    Leave();
     if (now.secs < kKeepSec) return;
     last = now;
     Append(now);
@@ -427,10 +569,67 @@ void GameLog::EndNow() {
 }
 
 bool GameLog::Alive() {
-    if (IsJava(now.exe)) return nowWin && IsWindow(nowWin) && IsWindowVisible(nowWin); // java runs other things too: only the game's own window counts
-    for (size_t i = 0; i < lib.size(); ++i)
-        if (lib[i].id == now.id) return sys::games::Alive(lib, (int)i) != nullptr;
-    return AnyWindowOf(now.exe); // told by what it is: its own program's windows
+    if (heldProc && WaitForSingleObject(heldProc, 0) == WAIT_TIMEOUT && IsWindow(heldWin) && IsWindowVisible(heldWin)) return true; // held: asked of windows, no walk through every window
+    HWND w = nullptr; // the window or the process went: a starter may have handed over, so every window is looked through
+    if (IsJava(now.exe)) w = nowWin && IsWindow(nowWin) && IsWindowVisible(nowWin) ? nowWin : nullptr; // java runs other things too: only the game's own window counts
+    else {
+        bool listed = false;
+        for (size_t i = 0; i < lib.size() && !listed; ++i)
+            if (lib[i].id == now.id) listed = true, w = sys::games::Alive(lib, (int)i);
+        if (!listed) w = AnyWindowOf(now.exe); // told by what it is: its own program's windows
+    }
+    if (w) Hold(w);
+    else Release();
+    return w != nullptr;
+}
+
+void GameLog::Hold(HWND w) {
+    if (!w || (w == heldWin && heldProc)) return;
+    Release();
+    heldWin = w;
+    const DWORD pid = sys::games::WindowPid(w);
+    heldProc = pid ? OpenProcess(SYNCHRONIZE, FALSE, pid) : nullptr;
+    if (!heldProc && !holdSaid) holdSaid = true, Say(L"holding the game's process; its windows are walked instead", HRESULT_FROM_WIN32(GetLastError())); // a protected game may refuse even this
+}
+
+void GameLog::Release() {
+    if (heldProc) CloseHandle(heldProc);
+    heldProc = nullptr, heldWin = nullptr;
+}
+
+bool GameLog::Ask(HWND fg, bool ask) {
+    if (!ask || fgExe.empty() || !Fills(fg)) {
+        fullFor = 0;
+        return false;
+    }
+    if (++fullFor != kAskSec) return false; // once per stay in front
+    if (std::find(asked.begin(), asked.end(), fgExe) != asked.end() || std::find(marked.begin(), marked.end(), fgExe) != marked.end() || ignored.count(L"exe:" + fgExe)) return false;
+    if (sys::games::NotGame(fgExe)) return false; // a browser's or a player's fullscreen is never asked about
+    asked.push_back(fgExe);
+    if (asked.size() > kAskedCap) asked.erase(asked.begin());
+    SaveAsked();
+    wchar_t title[256] = {};
+    askExe = fgExe;
+    askName = GetWindowTextW(fg, title, (int)std::size(title)) > 0 ? std::wstring(title) : sys::games::ProductName(fgExe);
+    return true;
+}
+
+void GameLog::SaveAsked() const { sys::SaveText(kAskedVal, Join(asked)); }
+
+void GameLog::NotAGame(const std::wstring& id) {
+    if (id.empty()) return;
+    if (playing && now.id == id) {
+        Leave();
+        now = Session{}; // never kept: it was no game
+    }
+    if (const Game* g = GameOf(id)) {
+        Game pick = *g; // forgetting changes the list it lives in
+        Forget(pick);
+        return;
+    }
+    ignored.insert(id); // told by what it is: never told so again
+    SaveLists();
+    Compose();
 }
 
 void GameLog::LoadHistory() {
@@ -575,7 +774,7 @@ std::wstring GameLog::PickProgram(HWND owner) {
 }
 
 void GameLog::Forget(const Game& g) {
-    auto was = std::find(marked.begin(), marked.end(), g.exe);
+    auto was = std::find_if(marked.begin(), marked.end(), [&](const std::wstring& m) { return L"exe:" + m == g.id; }); // by its id: a program followed into a new version's folder has a new path
     if (g.source == sys::games::kMarked && was != marked.end()) marked.erase(was);
     else ignored.insert(g.id);
     SaveLists();

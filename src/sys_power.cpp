@@ -3,6 +3,9 @@
 #include <powrprof.h>
 #include <shellapi.h>
 
+#include <algorithm>
+#include <iterator>
+
 namespace sys {
 namespace {
 
@@ -54,10 +57,26 @@ void SignOut() { Exit(EWX_LOGOFF, false); } // logoff needs no privilege
 
 }
 
-void SetAwake(bool on) { // per-thread, call from the ui thread
+void HoldDisplay(HoldWhy why, bool on) { // windows keeps one request per thread: counted here, so one letting go never ends another's
+    static int held[kHoldWhys] = {};
+    static bool asked = false;
+    held[why] = (std::max)(0, held[why] + (on ? 1 : -1));
+    const bool want = std::any_of(std::begin(held), std::end(held), [](int n) { return n > 0; });
+    if (want == asked) return;
     const EXECUTION_STATE flags =
-        on ? (ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED) : ES_CONTINUOUS; // continuous alone clears the request
-    if (SetThreadExecutionState(flags) == 0) OutputDebugStringW(L"[sys] SetThreadExecutionState failed\n");
+        want ? (ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED) : ES_CONTINUOUS; // continuous alone clears the request
+    if (SetThreadExecutionState(flags) == 0) {
+        OutputDebugStringW(L"[sys] SetThreadExecutionState failed\n");
+        return;
+    }
+    asked = want;
+}
+
+void SetAwake(bool on) { // a switch, not a count: the same answer twice changes nothing
+    static bool was = false;
+    if (on == was) return;
+    was = on;
+    HoldDisplay(kHoldAwake, on);
 }
 
 void SetEco(bool on) { // win11 ecoqos: e-cores, low clocks; ignored on older windows

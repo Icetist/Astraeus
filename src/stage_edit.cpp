@@ -41,17 +41,19 @@ int FacesThere() {
     return n;
 }
 
-float PageH(int page, int tab, int songChips, const Model& m) {
+constexpr float kSaidShare = 0.42f; // of the row the two second line chips share: the translation's name is the longer
+
+float PageH(int page, int tab, int songChips, bool second, const Model& m) { // second: this song has a pronunciation or a translation to offer
     bool vinyl = m.stageVinyl != 0;
     switch (page) {
     case kPageCover: return (vinyl ? 2 : 1) * kChipRow + 3 * kSlideRow; // vinyl adds its color row, and trades the corners for its spin speed
     case kPageSong: return kSlideRow + (songChips + 1) / 2 * kChipRow; // two to a row
     case kPageLyrics:
-        if (tab < StagePrefs::kVinyl) return kChipRow + 4 * kSlideRow;
-        return m.stageVinylClassic ? 2 * kChipRow + 4 * kSlideRow : 2 * kChipRow + kSlideRow; // vinyl: its words' two switches, then the column's numbers or the line's size
+        if (tab < StagePrefs::kVinyl) return (second ? 2 : 1) * kChipRow + 4 * kSlideRow;
+        return m.stageVinylClassic ? (second ? 3 : 2) * kChipRow + 4 * kSlideRow : 2 * kChipRow + kSlideRow; // vinyl: its words' two switches, then the column's numbers or the line's size
     case kPageClock: return kChipRow + (FacesThere() + kFaceCols - 1) / kFaceCols * kFaceRow + 2 * kSlideRow;
     case kPageScene: { // the room's own, then the visualizer's: what hangs off the visualizer shows only while it's on
-        float h = 2 * kChipRow + kSlideRow + kGroupGap + kChipRow;
+        float h = 3 * kChipRow + kSlideRow + kGroupGap + kChipRow;
         if (m.vizOn) h += 2 * kChipRow + 2 * kSlideRow + ((m.vizLooks & Model::kLookRim) || m.mediaWave == rim::kMediaRim ? kSlideRow : 0);
         return h;
     }
@@ -63,7 +65,7 @@ float PageH(int page, int tab, int songChips, const Model& m) {
 
 namespace {
 constexpr size_t kShapeFloats = sizeof(StagePrefs::Shape) / sizeof(float);
-constexpr size_t kScenePrefs = 19;
+constexpr size_t kScenePrefs = 21;
 constexpr int kSpinStep = 5; // the spin speed slider's steps, in percent // the switches and numbers after the two layouts in a snapshot: EditSnap and EditLoad keep the same order
 static_assert(sizeof(StagePrefs::Shape) == kShapeFloats * sizeof(float), "a layout is floats only: it goes into a snapshot as they are");
 }
@@ -76,7 +78,7 @@ History::Snap Stage::EditSnap() const { // both versions, then the scene's own s
         const float* f = reinterpret_cast<const float*>(&sh);
         s.insert(s.end(), f, f + kShapeFloats);
     }
-    for (int v : {model.stageArt, model.stageThump, model.stageHide, model.vizOn, model.vizLooks, model.vizFull, model.vizGain, model.vizAlpha, model.stageVinyl, model.stageVinylCtl, model.stageVinylSpeed, model.stageVinylSound, model.stageVinylLabel, model.stageVinylGlow, model.mediaWave, model.rimGlow, model.lyricScale, model.stageVinylClassic, model.stageClockFace}) s.push_back((float)v);
+    for (int v : {model.stageArt, model.stageThump, model.stageHide, model.vizOn, model.vizLooks, model.vizFull, model.vizGain, model.vizAlpha, model.stageVinyl, model.stageVinylCtl, model.stageVinylSpeed, model.stageVinylSound, model.stageVinylLabel, model.stageVinylGlow, model.mediaWave, model.rimGlow, model.lyricScale, model.stageVinylClassic, model.stageClockFace, sp.second, model.stageAwake}) s.push_back((float)v);
     return s;
 }
 
@@ -89,7 +91,7 @@ void Stage::EditLoad(const History::Snap& s) {
         int* field;
         const wchar_t* key;
     } prefs[] = {{&model.stageArt, L"StageArtBg"}, {&model.stageThump, L"StageThump"}, {&model.stageHide, L"StageHide"}, {&model.vizOn, L"Visualizer"},
-                 {&model.vizLooks, L"VizLooks"}, {&model.vizFull, L"VizFull"}, {&model.vizGain, L"VizGain"}, {&model.vizAlpha, L"VizAlpha"}, {&model.stageVinyl, L"StageVinyl"}, {&model.stageVinylCtl, L"StageVinylCtl"}, {&model.stageVinylSpeed, L"StageVinylSpeed"}, {&model.stageVinylSound, L"StageVinylSound"}, {&model.stageVinylLabel, L"StageVinylLabel"}, {&model.stageVinylGlow, L"StageVinylGlow"}, {&model.mediaWave, L"MediaWave"}, {&model.rimGlow, L"RimGlow"}, {&model.lyricScale, L"LyricScale"}, {&model.stageVinylClassic, L"StageVinylClassic"}, {&model.stageClockFace, L"StageClockFace"}};
+                 {&model.vizLooks, L"VizLooks"}, {&model.vizFull, L"VizFull"}, {&model.vizGain, L"VizGain"}, {&model.vizAlpha, L"VizAlpha"}, {&model.stageVinyl, L"StageVinyl"}, {&model.stageVinylCtl, L"StageVinylCtl"}, {&model.stageVinylSpeed, L"StageVinylSpeed"}, {&model.stageVinylSound, L"StageVinylSound"}, {&model.stageVinylLabel, L"StageVinylLabel"}, {&model.stageVinylGlow, L"StageVinylGlow"}, {&model.mediaWave, L"MediaWave"}, {&model.rimGlow, L"RimGlow"}, {&model.lyricScale, L"LyricScale"}, {&model.stageVinylClassic, L"StageVinylClassic"}, {&model.stageClockFace, L"StageClockFace"}, {&sp.second, L"LyricSecond"}, {&model.stageAwake, L"StageAwake"}};
     size_t at = StagePrefs::kShapes * kShapeFloats;
     for (const Pref& p : prefs) {
         int v = (int)s[at++];
@@ -131,7 +133,7 @@ void Stage::EditNudge(int dx, int dy, bool big) {
 D2D1_RECT_F Stage::BarRect(float show) {
     bool extras = !model.stageVinyl || model.stageVinylCtl; // as the song page lays its switches out
     int songChips = (model.stageVinyl ? 1 : 0) + (extras ? 2 : 0) + (editTab != 1 ? 2 : 0);
-    float want = (std::min)(kPanelChrome + PageH(editPage, editTab, songChips, model), H - 2 * kEdge);
+    float want = (std::min)(kPanelChrome + PageH(editPage, editTab, songChips, lyrDoc && (lyrDoc->said || lyrDoc->meant), model), H - 2 * kEdge);
     float h = ui.Smooth(Ui::Id("st.ed.h"), want, 16), w = (std::min)(kPanelW, W - 2 * kEdge);
     if (barAuto) { // it keeps out of the way of what's picked, on its own, until it's been put somewhere by hand
         D2D1_RECT_F parts[kEditParts] = {partClock, partCtl, partLyrics, partText, partCover, partWave};
@@ -281,6 +283,7 @@ void Stage::ResetPage(int page) {
     case kPageLyrics:
         s.lyrX = d.lyrX, s.lyrY = d.lyrY, s.lyrW = d.lyrW, s.lyrH = d.lyrH, s.lyrAlign = d.lyrAlign, s.lyrDim = d.lyrDim, s.lyrHaze = d.lyrHaze, s.lyrAnchor = d.lyrAnchor;
         num(model.lyricScale, L"LyricScale", Model::kLyricDef);
+        num(sp.second, L"LyricSecond", StagePrefs::kSecondAuto);
         break;
     case kPageClock:
         s.clockOn = d.clockOn, s.clockS = d.clockS, s.clockX = d.clockX, s.clockY = d.clockY, s.clockA = d.clockA;
@@ -396,7 +399,20 @@ void Stage::EditPage(const D2D1_RECT_F& body, bool live) { // the picked page's 
             int was = (int)std::lround(s.lyrAlign), picked = sheet::Segmented(ui, look, "st.ed.lyr.align", r, kAlign, 3, was, live);
             if (picked >= 0) s.lyrAlign = (float)picked, sp.SaveShape();
         };
+        auto under = [&] { // a small second line, one or the other: each offered only while this song has it, both off is none
+            if (!lyrDoc || !(lyrDoc->said || lyrDoc->meant)) return;
+            int shows = sp.SecondFor(lyrDoc->said, lyrDoc->meant, lyrDoc->foreign);
+            float saidW = (wide - kChipGap) * kSaidShare, at = x;
+            auto one = [&](const char* id, const wchar_t* label, int which, float cell) {
+                if (w::Chip(ui, look, Ui::Id(id), Rect(at, y, cell, kChipH), label, shows == which) && live) model.SetPref(sp.second, L"LyricSecond", shows == which ? (int)StagePrefs::kSecondOff : which);
+                at += cell + kChipGap;
+            };
+            if (lyrDoc->said) one("st.ed.lyr.said", L"Pronunciation", StagePrefs::kSecondSaid, saidW);
+            if (lyrDoc->meant) one("st.ed.lyr.meant", L"Translation (Chinese)", StagePrefs::kSecondMeant, wide - kChipGap - saidW); // the only language the source translates into
+            y += kChipRow;
+        };
         auto column = [&] { // the scrolling words' own numbers, the full player's and vinyl's classic look alike
+            under();
             setting("st.ed.lyr.type", L"Type size", model.lyricScale, L"LyricScale", Model::kLyricMin, Model::kLyricMax, kLyricStep, model.fullLyrics != 0);
             percent("st.ed.lyr.line", L"Sung line height", s.lyrAnchor, StagePrefs::kAnchorLo, StagePrefs::kAnchorHi, 100);
             percent("st.ed.lyr.dim", L"Other lines", s.lyrDim, StagePrefs::kLyrDimLo, StagePrefs::kLyrDimHi, 100);
@@ -437,6 +453,8 @@ void Stage::EditPage(const D2D1_RECT_F& body, bool live) { // the picked page's 
         if (chip("st.ed.sc.thump", L"Cover thump", model.stageThump != 0)) pref(model.stageThump, L"StageThump");
         if (chip("st.ed.sc.hide", L"Hide at rest", model.stageHide != 0)) pref(model.stageHide, L"StageHide");
         if (chip("st.ed.sc.lyrics", L"Lyrics", model.fullLyrics != 0)) pref(model.fullLyrics, L"FullLyrics"); // always here: the lyrics page shows only while there are lyrics, so off there was off for good
+        if (chip("st.ed.sc.awake", L"Keep screen on", model.stageAwake != 0)) pref(model.stageAwake, L"StageAwake"); // while a song plays with its lyrics up
+        y += kChipRow, col = 0;
         percent("st.ed.sc.dim", L"Darken the background", s.dim, 0, StagePrefs::kDimHi, 100);
         y += kGroupGap;
         // the visualizer: its switch, then what hangs off it, only while it's on

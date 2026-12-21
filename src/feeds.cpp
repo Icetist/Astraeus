@@ -36,7 +36,7 @@ constexpr int kMaxDepth = 64;
 constexpr int64_t kDaySec = 86400;
 constexpr int kWindowDays = 30;
 constexpr int kChartDays = 14;
-constexpr ULONGLONG kEveryQuote = 5 * 60000, kEveryMetric = 2 * 60000, kEveryRates = 6 * 3600000ULL, kEverySky = 30 * 60000, kEveryAccount = 15 * 60000, kEveryThermal = 15000;
+constexpr ULONGLONG kEveryQuote = 5 * 60000, kEveryMetric = 2 * 60000, kEveryRates = 6 * 3600000ULL, kEveryFixtures = 30 * 60000, kEveryAccount = 15 * 60000, kEveryThermal = 15000;
 constexpr ULONGLONG kEverySport = 60000; // scores: a live game moves by the minute
 constexpr ULONGLONG kRetry = 3 * 60000; // a failure is asked again sooner than a success, never in a spin
 constexpr DWORD kScreenTickMs = 15000; // how often the foreground app is noted
@@ -372,6 +372,9 @@ const Count kCounts[] = {
     {"instagram", L"https://graph.instagram.com/me?fields=followers_count&access_token={key}", kNoAuth, "instagram.key", "followers_count", L"followers"},
 };
 
+constexpr char kGithubKey[] = "github.key", kLinearKey[] = "linear.key", kSupabaseKey[] = "supabase.key", kGmailKey[] = "gmail.key"; // the accounts with a fetch of their own
+constexpr const char* kOwnKeys[] = {kGithubKey, kLinearKey, kSupabaseKey, kGmailKey}; // with the two tables above, every key there is: a new account goes in one of the three
+
 std::wstring Fill(std::wstring url, const std::wstring& key, const std::wstring& key2, int page, int64_t since) {
     auto put = [&](const wchar_t* tag, const std::wstring& v) {
         std::wstring t = tag;
@@ -479,7 +482,7 @@ Series FetchCount(const Count& c) {
 
 Series FetchGithub(const std::string& id) {
     Series out;
-    std::wstring key = Secret("github.key");
+    std::wstring key = Secret(kGithubKey);
     if (key.empty()) return Fail(L"Connect it with your token");
     std::wstring head = L"Authorization: Bearer " + key + L"\r\nAccept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28\r\n";
     if (id == "github.activity") { // the contribution grid, by day
@@ -540,7 +543,7 @@ Series FetchLeetcode() {
 
 Series FetchLinear() {
     Series out;
-    std::wstring key = Secret("linear.key");
+    std::wstring key = Secret(kLinearKey);
     if (key.empty()) return Fail(L"Connect it with your key");
     std::string q = "{\"query\":\"query{viewer{assignedIssues(first:100,filter:{state:{type:{nin:[\\\"completed\\\",\\\"canceled\\\"]}}}){nodes{state{type}}}}}\"}";
     Resp r = Http(L"https://api.linear.app/graphql", L"Authorization: " + key + L"\r\n", q);
@@ -560,7 +563,7 @@ Series FetchLinear() {
 
 Series FetchSupabase() {
     Series out;
-    std::wstring key = Secret("supabase.key"), ref = Setting("supabase.id");
+    std::wstring key = Secret(kSupabaseKey), ref = Setting("supabase.id");
     if (key.empty() || ref.empty()) return Fail(L"Connect it with your token and project");
     std::wstring head = L"Authorization: Bearer " + key + L"\r\n";
     Resp h = Http(L"https://api.supabase.com/v1/projects/" + Esc(ref) + L"/health?services=db", head);
@@ -576,7 +579,7 @@ Series FetchSupabase() {
 
 Series FetchGmail() {
     Series out;
-    std::wstring who = Setting("gmail.id"), pass = Secret("gmail.key");
+    std::wstring who = Setting("gmail.id"), pass = Secret(kGmailKey);
     if (who.empty() || pass.empty()) return Fail(L"Connect it with an app password");
     std::string both = Narrow(who + L":" + pass);
     std::wstring basic = ToBase64((const BYTE*)both.data(), (DWORD)both.size());
@@ -650,32 +653,6 @@ Series FetchRates(const std::wstring& from, const std::wstring& to) {
     if (!rate) return Fail(L"No such currency");
     out.value = Num(rate);
     out.text = from + L" → " + to;
-    out.ok = true;
-    return out;
-}
-
-Series FetchSky(const std::wstring& place) { // sunrise, sunset, wind and rain, for the place the forecast already uses
-    Series out;
-    if (place.empty()) return Fail(L"Finding the place");
-    std::wstring city = place.substr(0, place.find(L',')); // the forecast's "city, country": the search takes the city
-    Resp g = Http(L"https://geocoding-api.open-meteo.com/v1/search?count=1&name=" + Esc(city));
-    J where;
-    if (g.status != 200 || !ParseBody(g.body, where) || !At(where, "results.0.latitude")) return Fail(L"Couldn't place it");
-    wchar_t q[256];
-    swprintf_s(q, L"https://api.open-meteo.com/v1/forecast?latitude=%.3f&longitude=%.3f&current=wind_speed_10m,relative_humidity_2m&daily=sunrise,sunset,precipitation_sum&forecast_days=1&timezone=auto",
-               Num(At(where, "results.0.latitude")), Num(At(where, "results.0.longitude")));
-    Resp r = Http(q);
-    J doc;
-    if (r.status != 200 || !ParseBody(r.body, doc)) return Fail(Why(r.status));
-    out.value = Num(At(doc, "current.wind_speed_10m"));
-    out.extra = Num(At(doc, "daily.precipitation_sum.0"));
-    out.extra2 = Num(At(doc, "current.relative_humidity_2m"));
-    auto clock = [&](const char* path) { // "2026-11-05T06:12": minutes into the local day
-        const J* j = At(doc, path);
-        if (!j || j->s.size() < 16) return -1.0;
-        return atoi(j->s.c_str() + 11) * 60.0 + atoi(j->s.c_str() + 14);
-    };
-    out.points = {clock("daily.sunrise.0"), clock("daily.sunset.0")};
     out.ok = true;
     return out;
 }
@@ -1219,11 +1196,10 @@ State& S() {
 
 ULONGLONG Pace(const std::string& id) {
     if (id.rfind("quote:", 0) == 0) return kEveryQuote;
-    if (id == "sport:chess" || id.rfind("next:", 0) == 0) return kEverySky; // fixtures, results and broadcasts don't move by the minute
+    if (id == "sport:chess" || id.rfind("next:", 0) == 0) return kEveryFixtures; // fixtures, results and broadcasts don't move by the minute
     if (id.rfind("sport:", 0) == 0 || id.rfind("match:", 0) == 0) return kEverySport;
     if (id.rfind("metric", 0) == 0) return kEveryMetric;
     if (id.rfind("rates", 0) == 0) return kEveryRates;
-    if (id.rfind("sky", 0) == 0) return kEverySky;
     if (id == "thermal") return kEveryThermal;
     return kEveryAccount;
 }
@@ -1242,7 +1218,6 @@ Series Fetch(const std::string& id) {
         std::wstring a = Setting("rates.from"), b = Setting("rates.to");
         return FetchRates(a.empty() ? L"USD" : a, b.empty() ? L"EUR" : b);
     }
-    if (id == "sky") return FetchSky(Setting("sky.place"));
     if (id == "thermal") return ReadThermal();
     if (id.rfind("github", 0) == 0) return FetchGithub(id);
     if (id == "leetcode") return FetchLeetcode();
@@ -1383,6 +1358,17 @@ void SetSecret(const char* key, const std::wstring& value) {
     if (!CryptProtectData(&in, L"widget key", nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out)) return;
     sys::SaveText(SettingName(key).c_str(), ToBase64(out.pbData, out.cbData));
     LocalFree(out.pbData);
+}
+
+bool IsSecret(const wchar_t* name) {
+    auto is = [name](const char* key) { return !_wcsicmp(SettingName(key).c_str(), name); };
+    for (const Money& m : kMoney)
+        if (is(m.key)) return true;
+    for (const Count& c : kCounts)
+        if (is(c.key)) return true;
+    for (const char* key : kOwnKeys)
+        if (is(key)) return true;
+    return false;
 }
 
 void Start(HWND notify, UINT msg, const wchar_t* folder) {

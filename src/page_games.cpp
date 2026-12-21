@@ -10,9 +10,11 @@
 #include <map>
 #include <unordered_set>
 
+#include "artqueue.h"
 #include "cues.h"
 #include "glyphs.h"
 #include "history.h"
+#include "mem.h"
 #include "page_sheet.h"
 #include "stageprefs.h"
 
@@ -33,12 +35,13 @@ constexpr float kTwoCols = 720; // and this wide it is
 constexpr float kPlay = 26; // a sound's preview button
 constexpr int kTopPlayed = 5; // most played, shown above the library
 constexpr UINT kCoverPx = 192; // launcher art decoded this small: it's drawn at 64 at most
-constexpr size_t kArtCap = 128; // pictures kept per device, cleared when it fills
+constexpr size_t kArtCap[] = {128, 64, 32}; // pictures kept, by mem::Level; past it the one unseen longest goes
 constexpr int kIconPx = 32;
 constexpr float kInfoR = 7, kTipPad = 12, kTipLine = 18, kTipSlack = 8; // the ⓘ by the sounds, and its tip
 const wchar_t* const kInfoLines[] = {L"Some fullscreen games cover the pill.", L"The sound tells you Astraeus has noticed the game."};
 const wchar_t* const kPauseLines[] = {L"A shortcut that stops recording, and starts it again.", L"While paused nothing is kept: a clip after it starts there."};
-const wchar_t* const kLongLines[] = {L"Saves the last 2 minutes, whatever the usual length is.", L"Once it's set, 2 minutes are kept in memory while you play."};
+const wchar_t* const kLongLines[] = {L"Saves the last 2 minutes, whatever the usual length is.", L"Once it's set, 2 minutes are kept while you play."};
+const wchar_t* const kMarkLines[] = {L"How a save shows while a game fills the screen:", L"a small mark for a moment and the sound, or just the sound."};
 const wchar_t* const kAfterLines[] = {L"Keeps recording this long after you press the key,", L"so the clip has the moment and what came of it."};
 constexpr float kSortH = 22, kSortText = 11, kSortGap = 14; // the list's order: three quiet words under its title
 constexpr float kMenuW = 184, kMenuRow = 30, kMenuPad = 5; // a game's right-click menu
@@ -72,18 +75,26 @@ const Pref kPrefs[] = {{&Model::gamePill, L"GamePill", 1}, {&Model::gameSummary,
                        {&Model::cueStyle, L"CueStyle", 0}, {&Model::cueVol, L"CueVolume", sys::cues::kVolDef}, {&Model::cueOn, L"CueGameOn", 1}, {&Model::cueOff, L"CueGameOff", 1},
                        {&Model::cueAlways, L"CueAlways", 1}, {&Model::clipSecs, L"ClipSeconds", 30}, {&Model::clipQuality, L"ClipQuality", 1},
                        {&Model::clipAudio, L"ClipAudio", 1}, {&Model::clipCursor, L"ClipCursor", 0},
-                       {&Model::clipFps, L"ClipFps", 60}, {&Model::clipHeight, L"ClipHeight", 0}, {&Model::clipMic, L"ClipMic", 0}, {&Model::clipAfter, L"ClipAfter", 0},
-                       {&Model::clipVoice, L"ClipVoice", 0}}; // not the master switch: reset never turns recording off
+                       {&Model::clipFps, L"ClipFps", 60}, {&Model::clipHeight, L"ClipHeight", 0}, {&Model::clipMic, L"ClipMic", 0}, {&Model::clipAfter, L"ClipAfter", 0}, {&Model::clipMark, L"ClipMark", 1},
+                       {&Model::clipVoice, L"ClipVoice", 0}, {&Model::clipFull, L"ClipFull", 0}}; // not the master switch: reset never turns recording off
+const wchar_t* const kFullLines[] = {L"Off: when the PC is full, the clip eases off first, to 30 fps and then fewer bits,", L"so the game stays smooth. On: the clip never does."};
 const wchar_t* const kVoiceLines[] = {L"Say it while a game records and a clip is saved, as the shortcut does. Heard on this PC only.",
                                       L"Needs Windows' speech pack, and Settings › Privacy › Microphone › desktop apps on."};
 constexpr float kPhraseRowH = 46, kPhraseBig = 19, kPhraseBoxH = 32, kPhrasePad = 8, kPhraseMinW = 70, kPhraseGap = 4; // the phrase, big enough to read off while playing
 constexpr size_t kWakeLen = 6; // "Astra ": fixed, only the words after it change
 constexpr float kNoteH = 34; // two short lines under the clip settings
+constexpr float kMicChipW = 190; // the microphone's name, on the right of its row
 constexpr float kNoticeW = 600, kNoticeH = 300, kNoticeBtnW = 170, kMarkR = 18; // the page while recording is off
+constexpr ULONGLONG kNotShowMs = 15000; // why there was no clip stays this long in the note
 constexpr float kClipBtnW = 104; // save clip, on the card on top
 constexpr float kChipW = 128; // the clip key's capture chip
-constexpr double kMbitAt1080[] = {6, 10, 16, 25}; // light, balanced, high, max at 1080p60: for the disk estimate before recording
 constexpr double kAudioMbPerSec = 0.19; // the sound kept as plain samples
+
+double MbPerSec(const Model& m) { // what recording with these settings takes, megabytes
+    sys::clip::Options o;
+    o.fps = m.clipFps, o.quality = m.clipQuality, o.height = m.clipHeight;
+    return sys::clip::Estimate(o) / 8e6 + kAudioMbPerSec;
+}
 
 History::Snap Snap(const Model& m) {
     History::Snap s;
@@ -178,13 +189,14 @@ void NowCard(PageCtx& p, const D2D1_RECT_F& r) {
     D2D1_RECT_F art = Rect(r.left + 18, cy - kArtBig / 2, kArtBig, kArtBig);
     Art(c, t, art, kArtBigR, s.cover, s.exe);
     bool rec = live && m.clip;
-    size_t kept = s.clips > 0 ? ClipCount(m, s.name) : 0; // what's in its folder now: clips deleted since don't count
+    const ClipKeeper::Mood mood = m.clip.Now();
+    size_t kept = ClipCount(m, s.name); // what's in its folder now: clips deleted since don't count, one saved after the game ended does
     bool clips = !live && kept > 0;
     float x = art.right + 16, tw = r.right - x - 16 - (rec ? 2 * kClipBtnW + 20 : clips ? kClipBtnW + 12 : 0);
-    c.TextSp(rec ? (m.clip->Paused() ? L"PLAYING NOW  ·  PAUSED" : L"PLAYING NOW  ·  RECORDING") : live ? L"PLAYING NOW" : L"LAST PLAYED", Rect(x, cy - 36, tw, 14), Weight::Medium, 10, live ? t.accent : t.textLow, 1.4f);
+    c.TextSp(rec ? (mood == ClipKeeper::kPaused ? L"PLAYING NOW  ·  PAUSED" : mood == ClipKeeper::kRecording ? L"PLAYING NOW  ·  RECORDING" : L"PLAYING NOW  ·  WAITING") : live ? L"PLAYING NOW" : L"LAST PLAYED", Rect(x, cy - 36, tw, 14), Weight::Medium, 10, live ? t.accent : t.textLow, 1.4f);
     D2D1_RECT_F btn = Rect(r.right - kClipBtnW - 16, cy - kBtnH / 2, kClipBtnW, kBtnH);
     if (rec && Act(p.ui, t, Ui::Id("gm.clip.save"), btn, L"Save clip", true, false, !m.clip->Paused())) m.ClipSave();
-    if (rec && Act(p.ui, t, Ui::Id("gm.clip.pause"), Rect(btn.left - kClipBtnW - 8, btn.top, kClipBtnW, kBtnH), m.clip->Paused() ? L"Resume" : L"Pause", false, false, true)) m.clip->Pause(!m.clip->Paused()); // paused, nothing is kept
+    if (rec && Act(p.ui, t, Ui::Id("gm.clip.pause"), Rect(btn.left - kClipBtnW - 8, btn.top, kClipBtnW, kBtnH), m.clip->Paused() ? L"Resume" : L"Pause", false, false, true)) m.clip.Pause(!m.clip->Paused()); // paused, nothing is kept
     if (clips && Act(p.ui, t, Ui::Id("gm.clip.open"), btn, L"Its clips", false, false, true)) OpenRecordings(s.name);
     c.Text(s.name, Rect(x, cy - 20, tw, 24), Weight::Semi, 17, t.text);
     std::wstring line = live ? GameLog::Span(s.secs) + L" so far" : L"Played " + GameLog::Span(s.secs) + L"  ·  " + When(s.start);
@@ -201,8 +213,7 @@ void ListRunning() { // programs with a window of their own right now, once each
     EnumWindows([](HWND w, LPARAM lp) -> BOOL {
         Ask& a = *reinterpret_cast<Ask*>(lp);
         if (!IsWindowVisible(w) || GetWindow(w, GW_OWNER) || (GetWindowLongW(w, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) || GetWindowTextLengthW(w) == 0) return TRUE;
-        DWORD pid = 0;
-        GetWindowThreadProcessId(w, &pid);
+        DWORD pid = sys::games::WindowPid(w); // a store game's frame: the game inside it, as detection sees it
         if (pid == GetCurrentProcessId()) return TRUE;
         std::wstring exe = sys::games::Lower(sys::games::ExeOf(pid));
         if (exe.empty() || exe.find(L"\\windows\\") != std::wstring::npos || !a.seen.insert(exe).second) return TRUE; // windows' own: never a game
@@ -238,7 +249,18 @@ void InfoTip(Canvas& c, const Theme& t, const D2D1_RECT_F& area) { // drawn last
     for (int i = 0; i < 2; ++i) c.Text(tipLines[i], Rect(x + kTipPad, y + kTipPad - 3 + i * kTipLine, wide, kTipLine), Weight::Regular, 12, (i ? t.textDim : t.text).Alpha(tipFade));
 }
 
-float SettingsH() { return 30 + 4 * kLine + 8 + kLine + kSlideH + 3 * kLine + 12 + 8 + kSlideH + 4 + 11 * kLine + kPhraseRowH + kNoteH; } // the card's title, four switches, the sound's look, its volume, three switches; then clips: the length, five choices, three switches, the phrase, three keys, a note
+float SettingsH() { return 30 + 4 * kLine + 8 + kLine + kSlideH + 3 * kLine + 12 + 8 + kSlideH + 4 + 14 * kLine + kPhraseRowH + kNoteH; } // the card's title, four switches, the sound's look, its volume, three switches; then clips: the length, six choices, the microphone, four switches, the phrase, three keys, a note
+
+void NextMic(Model& m) { // voice chat's, then each microphone windows has, then voice chat's again. only on a click: listing them asks windows
+    std::wstring def;
+    const std::vector<sys::OutDev> mics = sys::ListIns(def);
+    size_t at = 0; // 0 voice chat's, else one past its place in the list
+    for (size_t i = 0; i < mics.size() && !m.clipMicId.empty(); ++i)
+        if (mics[i].id == m.clipMicId) at = i + 1;
+    const size_t next = (at + 1) % (mics.size() + 1);
+    m.clipMicId = next ? mics[next - 1].id : std::wstring(), m.clipMicName = next ? mics[next - 1].name : std::wstring();
+    sys::SaveText(L"ClipMicId", m.clipMicId), sys::SaveText(L"ClipMicName", m.clipMicName); // the recorder takes it with the next second's look
+}
 
 void NameField(Ui& ui, const Theme& t, Model& m, const D2D1_RECT_F& r);
 
@@ -303,10 +325,10 @@ void Settings(PageCtx& p, const D2D1_RECT_F& r) {
         int at = (int)(std::find(std::begin(Model::kClipSecs), std::end(Model::kClipSecs), m.clipSecs) - std::begin(Model::kClipSecs));
         float pos = drag >= 0 ? drag : (float)at / (kSteps - 1);
         int shown = (int)std::lround(pos * (kSteps - 1));
-        int mb = (int)std::lround((kMbitAt1080[m.clipQuality] / 8 + kAudioMbPerSec) * Model::kClipSecs[shown]);
+        int mb = (int)std::lround(MbPerSec(m) * Model::kClipSecs[shown]);
         std::wstring value = Model::ClipSpan(Model::kClipSecs[shown]) + L"  ·  " + (mb >= 1024 ? std::to_wstring((mb + 512) / 1024) + L" GB" : std::to_wstring(mb) + L" MB"); // short: it shares the row with the label
         bool released = false;
-        if (sheet::Knob(ui, t, Ui::Id("gm.clip.len"), Rect(in.left, y, Width(in), sheet::kSlideH), L"Length kept on disk", value, pos, rec, released, 1.0f / (kSteps - 1))) drag = pos;
+        if (sheet::Knob(ui, t, Ui::Id("gm.clip.len"), Rect(in.left, y, Width(in), sheet::kSlideH), L"Length kept", value, pos, rec, released, 1.0f / (kSteps - 1))) drag = pos;
         if (released && drag >= 0) {
             m.SetPref(m.clipSecs, L"ClipSeconds", Model::kClipSecs[(int)std::lround(drag * (kSteps - 1))]);
             drag = -1;
@@ -328,8 +350,27 @@ void Settings(PageCtx& p, const D2D1_RECT_F& r) {
     if (int got = choice("gm.clip.size", L"Size", sizes, 4, sizeAt); got >= 0) m.SetPref(m.clipHeight, L"ClipHeight", Model::kClipHeights[got]); // only ever scaled down
     const wchar_t* sounds[] = {L"None", L"The game", L"All"};
     if (int got = choice("gm.clip.snd", L"Sound", sounds, 3, m.clipAudio); got >= 0) m.SetPref(m.clipAudio, L"ClipAudio", got);
+    const wchar_t* marks[] = {L"Sound only", L"Mark and sound"}; // by clipMark
+    float markY = y;
+    if (int got = choice("gm.clip.mark", L"In the game", marks, 2, m.clipMark); got >= 0) m.SetPref(m.clipMark, L"ClipMark", got);
+    InfoDot(ui, t, {in.left + c.Measure(L"In the game", Weight::Regular, 11.5f) + kInfoR + 8, markY + kLine / 2}, "gm.info.mark", kMarkLines);
     row("gm.clip.mic", L"Your microphone too", m.clipMic, L"ClipMic", rec);
+    { // which one: a click goes on to the next windows has
+        const bool live = rec && m.clipMic;
+        const std::wstring name = m.clipMicId.empty() ? std::wstring(L"Same as voice chat") : m.clipMicName;
+        c.Text(L"Microphone", Rect(in.left, y, 90, kLine), Weight::Regular, 11.5f, live ? t.text : t.textLow);
+        const D2D1_RECT_F chip = Rect(in.right - kMicChipW, y + (kLine - kSegH) / 2, kMicChipW, kSegH);
+        if (live) {
+            if (w::Chip(ui, t, Ui::Id("gm.clip.micpick"), chip, name, false)) NextMic(m);
+            ui.Name(L"Microphone: " + name + L". Click for the next one");
+        } else {
+            c.Text(name, Inset(chip, 10, 0), Weight::Medium, 11.5f, t.textLow, Align::Center);
+        }
+        y += kLine;
+    }
     row("gm.clip.cursor", L"Show the mouse pointer", m.clipCursor, L"ClipCursor", rec);
+    row("gm.clip.full", L"Always full quality", m.clipFull, L"ClipFull", rec);
+    InfoDot(ui, t, {in.left + c.Measure(L"Always full quality", Weight::Regular, 11.5f) + kInfoR + 8, y - kLine / 2}, "gm.info.full", kFullLines);
     row("gm.clip.voice", L"Say a phrase to save a clip", m.clipVoice, L"ClipVoice", rec);
     InfoDot(ui, t, {in.left + c.Measure(L"Say a phrase to save a clip", Weight::Regular, 11.5f) + kInfoR + 8, y - kLine / 2}, "gm.info.voice", kVoiceLines);
     {
@@ -371,16 +412,34 @@ void Settings(PageCtx& p, const D2D1_RECT_F& r) {
     keyChip("gm.clip.key", L"Save shortcut", 1, m.clipKey);
     keyChip("gm.clip.pkey", L"Pause shortcut", 2, m.clipKeyPause);
     keyChip("gm.clip.lkey", L"Long clip shortcut", 3, m.clipKeyLong);
+    const double perSec = MbPerSec(m); // megabytes
+    const std::wstring why = m.clip.Why();
+    const bool noClip = !m.clipNot.empty() && GetTickCount64() - m.clipNotAt < kNotShowMs;
     std::wstring note, sub;
     if (m.clipKeyWhich) note = m.clipKeyWhich >= 2 ? L"Press the key, with Ctrl, Alt or Shift if you like. Backspace: none" : L"Press the key, with Ctrl, Alt or Shift if you like. Esc keeps the old one";
-    else if (m.clipKeyClash) note = L"Another app holds that shortcut: pick a different one";
-    else if (!m.clipWhy.empty()) note = m.clipWhy;
+    else if (m.clipKeyClash) note = L"Already taken: " + m.ClipKeysTaken() + L". Pick a different one";
+    else if (noClip) note = m.clipNot;
+    else if (!why.empty()) note = why;
     else if (m.field == Model::kFieldClipPhrase) note = L"Up to two short words after Astra, then Enter. Esc keeps the old ones";
     else if (rec && m.clipVoice && !m.PhraseWhy().empty()) note = m.PhraseWhy();
-    else if (m.clip) note = L"Only the game's window is recorded. " + std::to_wstring((int)std::lround(m.clip->Bytes() / 1048576.0)) + L" MB kept on disk" + (m.clip->HardwareEncoder() ? L"" : L", encoded by the processor");
-    else note = L"Only the game's window is recorded, never the screen. About " + std::to_wstring((int)std::lround((kMbitAt1080[m.clipQuality] / 8 + kAudioMbPerSec) * m.ClipKeep())) + L" MB of disk while playing";
+    else if (m.clip) note = L"Only the game's window is recorded. " + std::to_wstring((int)std::lround(m.clip->Bytes() / 1048576.0)) + L" MB kept " + (m.clip->OnDisk() ? L"on disk" : L"in memory") + (m.clip->HardwareEncoder() ? L"" : L", encoded by the processor");
+    else note = L"Only the game's window is recorded, never the screen. About " + std::to_wstring((int)std::lround(perSec * m.ClipKeep())) + L" MB of " + (sys::clip::FitsMemory(perSec * 1e6, m.ClipKeep()) ? L"memory" : L"disk") + L" while playing";
     sub = L"Saved to Videos\\Astraeus, a folder for each game";
-    bool bad = m.clipKeyClash || !m.clipWhy.empty() || (rec && m.clipVoice && !m.PhraseWhy().empty() && m.field != Model::kFieldClipPhrase && !m.clipKeyWhich);
+    if (m.clip)
+        if (const sys::clip::Setup got = m.clip->Encoder(); got.hardware && got.step > 0) sub = L"Recorded at " + std::to_wstring(got.height) + L"p, " + std::to_wstring(got.fps) + L" fps: this graphics card takes no more";
+    if (m.clip)
+        if (const sys::clip::Ease e = m.clip->Eased(); e.fps || e.lighter) sub = e.fps ? L"Recording at " + std::to_wstring(e.fps) + L" fps to keep the game smooth" : L"Recording lighter to keep the game smooth";
+    if (m.clip) {
+        const sys::clip::Hearing h = m.clip->Hears();
+        if (m.clipMic && h.headset) sub = L"The headset's microphone is left out: it would thin the game's sound. Pick it by name to use it";
+        else if (m.clipAudio && !h.game.open && FAILED(h.game.hr) && h.game.hr != HRESULT_FROM_WIN32(ERROR_NOT_FOUND)) { // not found: the game's process ended, it's followed to its next
+            wchar_t said[96];
+            swprintf_s(said, L"The game's sound can't be recorded just now (0x%08lX)", (unsigned long)h.game.hr);
+            sub = said;
+        }
+    }
+    if (m.clip && m.clip->Room() < m.ClipKeep()) sub = L"The disk is nearly full: there's room for the last " + Model::ClipSpan((int)m.clip->Room()) + L" only";
+    bool bad = m.clipKeyClash || noClip || (!why.empty() && m.clip.Now() != ClipKeeper::kSoon) || (rec && m.clipVoice && !m.PhraseWhy().empty() && m.field != Model::kFieldClipPhrase && !m.clipKeyWhich);
     c.Text(note, Rect(in.left, y + 2, Width(in), 16), Weight::Light, 11, bad ? kDanger : t.textDim);
     c.Text(sub, Rect(in.left, y + 18, Width(in), 16), Weight::Light, 11, t.textLow);
 }
@@ -624,27 +683,55 @@ void Column(PageCtx& p, const D2D1_RECT_F& view, float& scroll, const char* id, 
 }
 
 namespace {
-std::map<std::wstring, ComPtr<ID2D1Bitmap>> held; // tried ones too, as null: a missing picture isn't looked for every frame
+
+ArtQueue art(kArtCap[mem::Roomy], 0); // no picture: not looked for again until the device goes
+std::map<std::wstring, uint64_t> coverStamps; // each cover's file as its picture was asked for
+
+uint64_t FileStamp(const std::wstring& path) { // changes when the file does, 0 when it's not there
+    WIN32_FILE_ATTRIBUTE_DATA d{};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &d)) return 0;
+    uint64_t at = ((uint64_t)d.ftLastWriteTime.dwHighDateTime << 32) | d.ftLastWriteTime.dwLowDateTime;
+    return at ^ ((uint64_t)d.nFileSizeLow << 32);
 }
 
-void ForgetGameArt() { held.clear(), ForgetClipArt(); } // the device is going: its bitmaps go first, or they'd keep it alive and draw blank on the next one
+bool GamePic(const std::wstring& key, ArtQueue::Picture& out) { // "cover|program": the cover, else the program's icon
+    std::wstring cover = ArtQueue::Path(key), exe = key.substr(cover.size() + 1);
+    if (!cover.empty() && ArtQueue::Decode(cover, kCoverPx, out)) return true;
+    auto px = exe.empty() ? nullptr : IconPixels(exe);
+    if (!px) return false;
+    out.px = std::move(*px);
+    out.w = out.h = (UINT)kIconPx;
+    return true;
+}
+
+HWND PanelWindow() { // told when a picture is in: a pill asks for one without the page ever having been opened
+    static HWND panel = nullptr;
+    if (!IsWindow(panel)) panel = FindWindowW(L"AstraeusDrawer", nullptr);
+    return panel;
+}
+
+void DropChangedArt() { // a cover came in or was dropped: only pictures made from a file that changed go, the rest don't blink
+    std::unordered_set<std::wstring> changed;
+    for (auto it = coverStamps.begin(); it != coverStamps.end();) {
+        if (FileStamp(it->first) == it->second) {
+            ++it;
+            continue;
+        }
+        changed.insert(it->first);
+        it = coverStamps.erase(it);
+    }
+    if (!changed.empty()) art.DropIf([&](const std::wstring& key) { return changed.count(ArtQueue::Path(key)) != 0; });
+}
+
+}
+
+void ForgetGameArt() { art.Forget(), ForgetClipArt(); } // the device is going: its bitmaps go first, or they'd keep it alive and draw blank on the next one
 
 ID2D1Bitmap* GameArt(Canvas& c, const std::wstring& cover, const std::wstring& exe) {
     if (cover.empty() && exe.empty()) return nullptr;
-    std::wstring key = cover + L"|" + exe;
-    auto it = held.find(key);
-    if (it != held.end()) return it->second.Get();
-    if (held.size() >= kArtCap) held.clear();
-    ComPtr<ID2D1Bitmap> bmp;
-    if (!cover.empty())
-        if (ComPtr<IWICBitmapSource> src = gfx::DecodeFile(cover.c_str(), kCoverPx)) c.Target()->CreateBitmapFromWicBitmap(src.Get(), nullptr, &bmp);
-    if (!bmp && !exe.empty())
-        if (auto px = IconPixels(exe)) {
-            D2D1_BITMAP_PROPERTIES bp = D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
-            c.Target()->CreateBitmap({(UINT32)kIconPx, (UINT32)kIconPx}, px->data(), kIconPx * 4, bp, &bmp);
-        }
-    held[key] = bmp;
-    return bmp.Get();
+    if (!cover.empty() && !coverStamps.count(cover)) coverStamps[cover] = FileStamp(cover); // before it's read: a change after this one is noticed
+    art.Cap(kArtCap[mem::Now()]);
+    return art.Get(c, PanelWindow(), cover + L"|" + exe, GamePic);
 }
 
 void Notice(PageCtx& p) { // recording off: what the page is for, what it costs, and a choice
@@ -662,10 +749,12 @@ void Notice(PageCtx& p) { // recording off: what the page is for, what it costs,
     float y = mark.y + kMarkR + 16;
     c.Text(L"Record your games", Rect(card.left, y, w, 24), Weight::Semi, 17, t.text, Align::Center);
     y += 34;
-    int mb = (int)std::lround((kMbitAt1080[m.clipQuality] / 8 + kAudioMbPerSec) * m.clipSecs);
+    const double perSec = MbPerSec(m);
+    const int mb = (int)std::lround(perSec * m.clipSecs);
+    const bool inMemory = sys::clip::FitsMemory(perSec * 1e6, m.clipSecs); // a long one, or a small pc: on the disk
     const std::wstring lines[] = {L"This page notices the games you play, and keeps the last " + Model::ClipSpan(m.clipSecs),
-                                  L"of each in a temporary file, so a shortcut can save it as a clip.",
-                                  L"While a game runs that's about " + std::to_wstring(mb) + L" MB of disk and a little of the graphics card.",
+                                  std::wstring(L"of each ") + (inMemory ? L"in memory" : L"in a temporary file") + L", so a shortcut can save it as a clip.",
+                                  L"While a game runs that's about " + std::to_wstring(mb) + L" MB of " + (inMemory ? L"memory" : L"disk") + L" and a little of the graphics card.",
                                   L"With no game open, nothing runs. Only the game's window is ever recorded,",
                                   L"never the rest of your screen, and nothing leaves this PC."};
     for (const auto& line : lines) {
@@ -690,7 +779,7 @@ void DrawGames(PageCtx& p) {
         Notice(p);
         return;
     }
-    if (m.games.ArtEpoch() != artSeen) artSeen = m.games.ArtEpoch(), ForgetGameArt(); // a cover came in or was dropped: pictures made from the old files go
+    if (m.games.ArtEpoch() != artSeen || m.pageVisit != visitSeen) artSeen = m.games.ArtEpoch(), DropChangedArt(); // on a visit too: a launcher can renew its own picture in place
     if (m.pageVisit != visitSeen) { // a fresh visit: the list read again, and undo starts over
         visitSeen = m.pageVisit;
         adding = false, showHidden = false;

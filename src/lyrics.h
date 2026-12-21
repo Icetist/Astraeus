@@ -6,10 +6,17 @@
 
 namespace sys {
 
+struct Word {
+    double at = 0; // when it starts, seconds
+    int offset = 0; // where it starts in the line's text
+    float held = 0; // how long it's sung, seconds; 0 unknown, a guess by its length does
+};
+
 struct LyricLine {
     double start = 0, end = 0; // seconds; end is where the singing is guessed to stop, not the next line
     std::wstring text;
-    std::vector<std::pair<double, int>> words; // word-synced songs only: when each word starts, its offset in text
+    std::vector<Word> words; // in order; a line without word timing gets guessed beats
+    std::wstring said, meant; // the same line spelled out in latin letters, and translated; empty where the source has none
 };
 
 struct Lyrics {
@@ -20,6 +27,9 @@ struct Lyrics {
     bool chosen = false; // picked by hand: kept for good, an empty one means no lyrics for this song
     int version = -1, versions = 0; // just cycled to: which of how many, 0 hidden; -1 none were found; as loaded, unknown
     std::vector<LyricLine> lines;
+    bool said = false, meant = false; // some line has that second line; worked out as the song is kept
+    bool aged = false; // read from an older version's file and not looked up since: saved so it still will be
+    bool foreign = false; // mostly in a script none of this pc's languages are written in
 };
 
 struct LyricChoice { // one version of a song's lyrics, as a menu shows it

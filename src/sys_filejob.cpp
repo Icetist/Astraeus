@@ -19,6 +19,8 @@
 #include <thread>
 #include <unordered_set>
 
+#include "mem.h"
+
 using Microsoft::WRL::ComPtr;
 
 namespace sys {
@@ -26,9 +28,10 @@ namespace sys {
 namespace {
 
 constexpr uint64_t kBig = 4ull << 20; // a file this big is piped by hand; below it windows' copy is as quick and keeps everything
-constexpr size_t kPipe = 8u << 20; // one read or write of a big file
+constexpr size_t kPipe[] = {8u << 20, 8u << 20, 2u << 20}; // one read or write of a big file, by mem::Level; whole kAligns
 constexpr uint64_t kAlign = 4096; // unbuffered io moves whole sectors
-constexpr unsigned kWorkersMin = 2, kWorkersMax = 8;
+constexpr unsigned kWorkersMin = 2;
+constexpr unsigned kWorkersMax[] = {8, 4, 2}; // by mem::Level: each one holds a file or a photo
 constexpr ptrdiff_t kBigAtOnce = 2; // big files piped together on an ssd: more only splits the same bandwidth
 constexpr ULONGLONG kTellMs = 120;
 constexpr int kNameTries = 999;
@@ -132,7 +135,7 @@ struct Io { // a file opened for overlapped io, with one event per slot
     }
 };
 
-DWORD Pipe(const filejob::Item& it, const std::wstring& dst, FileJob::Run& r) { // 0, or why not; the copy is gone again on failure
+DWORD Pipe(const filejob::Item& it, const std::wstring& dst, size_t piece, FileJob::Run& r) { // 0, or why not; the copy is gone again on failure
     DWORD err = 0;
     uint64_t sent = 0;
     {
@@ -145,12 +148,12 @@ DWORD Pipe(const filejob::Item& it, const std::wstring& dst, FileJob::Run& r) { 
         FILE_ALLOCATION_INFO alloc = {};
         alloc.AllocationSize.QuadPart = (LONGLONG)it.size;
         SetFileInformationByHandle(out.h, FileAllocationInfo, &alloc, sizeof alloc); // claimed at once: one run on disk, no growing as it goes
-        uint8_t* mem = (uint8_t*)VirtualAlloc(nullptr, 2 * kPipe, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE); // page aligned, as unbuffered io needs
-        if (!mem) return ERROR_NOT_ENOUGH_MEMORY;
-        uint64_t pieces = (it.size + kPipe - 1) / kPipe;
+        uint8_t* buf = (uint8_t*)VirtualAlloc(nullptr, 2 * piece, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE); // page aligned, as unbuffered io needs
+        if (!buf) return ERROR_NOT_ENOUGH_MEMORY;
+        uint64_t pieces = (it.size + piece - 1) / piece;
         auto read = [&](uint64_t k) {
             int s = (int)(k & 1);
-            if (!ReadFile(in.h, mem + s * kPipe, (DWORD)kPipe, nullptr, in.At(s, k * kPipe)) && GetLastError() != ERROR_IO_PENDING) {
+            if (!ReadFile(in.h, buf + s * piece, (DWORD)piece, nullptr, in.At(s, k * piece)) && GetLastError() != ERROR_IO_PENDING) {
                 in.busy[s] = false;
                 err = GetLastError();
             }
@@ -158,7 +161,7 @@ DWORD Pipe(const filejob::Item& it, const std::wstring& dst, FileJob::Run& r) { 
         if (pieces) read(0);
         for (uint64_t k = 0; k < pieces && !err; ++k) {
             int s = (int)(k & 1);
-            uint64_t want = (std::min)((uint64_t)kPipe, it.size - k * kPipe);
+            uint64_t want = (std::min)((uint64_t)piece, it.size - k * piece);
             DWORD got = in.Finish(s);
             if (got < want) { // shrank while copying, or the read failed
                 err = got ? ERROR_HANDLE_EOF : GetLastError();
@@ -175,8 +178,8 @@ DWORD Pipe(const filejob::Item& it, const std::wstring& dst, FileJob::Run& r) { 
                 break;
             }
             uint64_t len = (want + kAlign - 1) & ~(kAlign - 1); // whole sectors; the end is cut back below
-            if (len > want) memset(mem + s * kPipe + want, 0, (size_t)(len - want));
-            if (!WriteFile(out.h, mem + s * kPipe, (DWORD)len, nullptr, out.At(s, k * kPipe)) && GetLastError() != ERROR_IO_PENDING) {
+            if (len > want) memset(buf + s * piece + want, 0, (size_t)(len - want));
+            if (!WriteFile(out.h, buf + s * piece, (DWORD)len, nullptr, out.At(s, k * piece)) && GetLastError() != ERROR_IO_PENDING) {
                 out.busy[s] = false;
                 err = GetLastError();
                 break;
@@ -189,7 +192,7 @@ DWORD Pipe(const filejob::Item& it, const std::wstring& dst, FileJob::Run& r) { 
             in.Finish(s, true);
             if (out.busy[s] && !out.Finish(s) && !err) err = GetLastError();
         }
-        VirtualFree(mem, 0, MEM_RELEASE);
+        VirtualFree(buf, 0, MEM_RELEASE);
         if (!err) {
             FILE_END_OF_FILE_INFO eof = {};
             eof.EndOfFile.QuadPart = (LONGLONG)it.size;
@@ -221,7 +224,8 @@ DWORD Small(const filejob::Item& it, const std::wstring& dst, FileJob::Run& r) {
 
 void Pool(std::vector<const filejob::Item*>& files, std::vector<std::wstring>& dsts, std::vector<char>& ok, unsigned workers, FileJob::Run& r) {
     std::atomic<size_t> next{0};
-    std::counting_semaphore<kWorkersMax> big(workers > 1 ? kBigAtOnce : 1);
+    std::counting_semaphore<kBigAtOnce> big(workers > 1 ? kBigAtOnce : 1);
+    const size_t piece = kPipe[mem::Now()]; // once: the level may change halfway through a file
     auto work = [&] {
         for (size_t i; (i = next++) < files.size() && !r.Stop();) {
             const filejob::Item& it = *files[i];
@@ -229,7 +233,7 @@ void Pool(std::vector<const filejob::Item*>& files, std::vector<std::wstring>& d
             DWORD e = ERROR_INVALID_FUNCTION;
             if (it.size >= kBig) {
                 big.acquire();
-                e = Pipe(it, dsts[i], r);
+                e = Pipe(it, dsts[i], piece, r);
                 big.release();
             }
             if (e && e != ERROR_CANCELLED && e != ERROR_FILE_EXISTS) e = Small(it, dsts[i], r); // a disk that won't do unbuffered io still copies
@@ -442,7 +446,7 @@ bool Spinning(const std::wstring& path) {
 }
 
 unsigned Workers(bool spinning) {
-    return spinning ? 1 : (std::clamp)(std::thread::hardware_concurrency(), kWorkersMin, kWorkersMax);
+    return spinning ? 1 : (std::clamp)(std::thread::hardware_concurrency(), kWorkersMin, kWorkersMax[mem::Now()]);
 }
 
 std::wstring Why(DWORD err) {

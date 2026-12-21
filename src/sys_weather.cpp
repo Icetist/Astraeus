@@ -17,6 +17,10 @@ constexpr ULONGLONG kRetryMs = 30 * 1000;  // backoff after failure, short: a dr
 constexpr ULONGLONG kGeoMs = 6 * 60 * 60 * 1000;  // where you are barely changes: look it up every few hours, not every refresh
 constexpr wchar_t kGeoUrl[] = L"http://ip-api.com/json/?fields=status,city,lat,lon";  // free tier is http only
 constexpr wchar_t kCityUrl[] = L"https://geocoding-api.open-meteo.com/v1/search?format=json&name=";  // a typed city, no key needed; the count follows the name
+constexpr ULONGLONG kSoonMs = 60 * 60 * 1000;  // a forecast older than this says nothing of the next hours
+constexpr int kRainLikely = 50;  // percent: from here it's worth a warning
+constexpr double kRainLeast = 0.1;  // mm in the hour: less isn't rain anyone would notice
+constexpr int kDayMin = 24 * 60;
 
 std::wstring UrlPart(const std::wstring& s) {  // percent-encoded utf-8, for the query string
     std::string u;
@@ -158,30 +162,45 @@ size_t Nth(std::string_view s, size_t i, int k) {  // where the k-th value of th
     }
 }
 
+double NumOr(std::string_view s, size_t i, double none) {  // optional numbers: missing or null reads as none
+    double v = 0;
+    return NumAt(s, i, v) ? v : none;
+}
+
+void ParseSun(std::string_view json, size_t daily, Wx& w) {  // today's sunrise and sunset, "2026-11-05T06:12"
+    std::string up, down;
+    if (!StrAt(json, Nth(json, FindKey(json, "sunrise", daily), 0), up) || !StrAt(json, Nth(json, FindKey(json, "sunset", daily), 0), down) || up.size() < 16 || down.size() < 16) return;
+    auto mins = [](const std::string& at) { return std::atoi(at.c_str() + 11) * 60 + std::atoi(at.c_str() + 14); };
+    int rise = mins(up), set = mins(down) + (down.compare(0, 10, up, 0, 10) > 0 ? kDayMin : 0);  // far north it sets after midnight
+    if (set > rise) w.sunrise = rise, w.sunset = set;  // the same moment twice is how a polar night is told
+}
+
 void ParseAhead(std::string_view json, Wx& w) {  // hours and days to come; optional, the card works without them
     const size_t hourly = FindKey(json, "hourly"), daily = FindKey(json, "daily");
     w.nHours = w.nDays = 0;
     if (hourly != std::string_view::npos) {
         size_t times = FindKey(json, "time", hourly), temps = FindKey(json, "temperature_2m", hourly), codes = FindKey(json, "weather_code", hourly),
-               days = FindKey(json, "is_day", hourly);
+               days = FindKey(json, "is_day", hourly), chances = FindKey(json, "precipitation_probability", hourly), rains = FindKey(json, "precipitation", hourly);
         for (int k = 1; k <= 8 && w.nHours < 8; ++k) {  // [0] is this hour
             std::string at;
             double t = 0, c = 0, d = 1;
             if (!StrAt(json, Nth(json, times, k), at) || at.size() < 13 || !NumAt(json, Nth(json, temps, k), t) || !NumAt(json, Nth(json, codes, k), c)) break;
             NumAt(json, Nth(json, days, k), d);
-            w.hours[w.nHours++] = {std::atoi(at.c_str() + 11), t, static_cast<int>(c), d != 0};
+            w.hours[w.nHours++] = {std::atoi(at.c_str() + 11), t, static_cast<int>(c), d != 0,
+                                   static_cast<int>(NumOr(json, Nth(json, chances, k), -1)), NumOr(json, Nth(json, rains, k), -1)};
         }
     }
     if (daily != std::string_view::npos) {
         size_t times = FindKey(json, "time", daily), his = FindKey(json, "temperature_2m_max", daily), los = FindKey(json, "temperature_2m_min", daily),
-               codes = FindKey(json, "weather_code", daily);
+               codes = FindKey(json, "weather_code", daily), chances = FindKey(json, "precipitation_probability_max", daily);
         for (int k = 1; k <= 5 && w.nDays < 5; ++k) {  // [0] is today
             std::string at;
             double hi = 0, lo = 0, c = 0;
             if (!StrAt(json, Nth(json, times, k), at) || at.size() < 10 || !NumAt(json, Nth(json, his, k), hi) || !NumAt(json, Nth(json, los, k), lo) ||
                 !NumAt(json, Nth(json, codes, k), c))
                 break;
-            w.days[w.nDays++] = {std::atoi(at.c_str()), std::atoi(at.c_str() + 5), std::atoi(at.c_str() + 8), hi, lo, static_cast<int>(c)};
+            w.days[w.nDays++] = {std::atoi(at.c_str()), std::atoi(at.c_str() + 5), std::atoi(at.c_str() + 8), hi, lo, static_cast<int>(c),
+                                 static_cast<int>(NumOr(json, Nth(json, chances, k), -1))};
         }
     }
 }
@@ -204,10 +223,40 @@ bool ParseWx(std::string_view json, Wx& w) {
     w.highC = hi;
     w.lowC = lo;
     w.valid = true;
+    w.feelsC = NumOr(json, FindKey(json, "apparent_temperature", cur), kNoTemp);
+    w.windKmh = NumOr(json, FindKey(json, "wind_speed_10m", cur), -1);
+    w.humidity = static_cast<int>(NumOr(json, FindKey(json, "relative_humidity_2m", cur), -1));
+    w.rainMm = NumOr(json, FindKey(json, "precipitation_sum", daily), -1);
+    w.uvMax = NumOr(json, FindKey(json, "uv_index_max", daily), -1);
+    double zone = 0;
+    if (NumAt(json, FindKey(json, "utc_offset_seconds"), zone)) w.zoneMin = static_cast<int>(zone) / 60;
+    ParseSun(json, daily, w);
     ParseAhead(json, w);
     return true;
 }
 
+bool SnowCode(int code) { return (code >= 71 && code <= 77) || code == 85 || code == 86; }
+bool WetCode(int code) { return code >= 51; }  // drizzle, rain, snow, storms
+
+}
+
+Wx& LatestWx() {
+    static Wx w;
+    return w;
+}
+
+std::wstring WxSoon(const Wx& w, bool h24) {
+    if (!w.valid || GetTickCount64() - w.at > kSoonMs || WetCode(w.code)) return {};
+    for (int i = 0; i < w.nHours; ++i) {
+        const WxHour& h = w.hours[i];
+        bool likely = h.rainPct >= 0 ? h.rainPct >= kRainLikely : WetCode(h.code);
+        if (!likely || (h.rainMm >= 0 && h.rainMm < kRainLeast)) continue;
+        wchar_t when[16];  // the hour and no finer: the data isn't either
+        if (h24) swprintf_s(when, L"%02d:00", h.hour);
+        else swprintf_s(when, L"%d %s", (h.hour + 11) % 12 + 1, h.hour < 12 ? L"AM" : L"PM");
+        return std::wstring(SnowCode(h.code) ? L"Snow" : L"Rain") + L" around " + when;
+    }
+    return {};
 }
 
 struct WxSvc::Impl {
@@ -263,13 +312,15 @@ struct WxSvc::Impl {
         if (size_t comma = want.find(L','); comma != std::wstring::npos) {
             auto trim = [](const std::wstring& s) { size_t a = s.find_first_not_of(L" \t"), b = s.find_last_not_of(L" \t"); return a == std::wstring::npos ? std::wstring() : s.substr(a, b - a + 1); };
             place = trim(want.substr(0, comma));
-            hint = trim(want.substr(comma + 1));
+            hint = trim(want.substr(comma + 1, want.find(L',', comma + 1) - comma - 1));  // "Paris, Texas, USA": the nearest word says which
         }
         std::wstring url = std::wstring(kCityUrl) + UrlPart(place) + (hint.empty() ? L"&count=1" : L"&count=10");
         double a = 0, b = 0;
         std::wstring n;
         std::string h;
         for (wchar_t c : hint) h += c < 0x80 ? static_cast<char>(c >= L'A' && c <= L'Z' ? c - L'A' + L'a' : c) : '?';
+        if (h == "uk") h = "gb";  // what people write, as the country codes have it
+        else if (h == "usa") h = "us";
         if (!detail::HttpGet(url.c_str(), body, stop, request)) return false;  // offline: tried again on the next refresh
         if (!ParseCity(body, a, b, n, h)) {
             std::lock_guard<std::mutex> lock(m);
@@ -339,14 +390,16 @@ struct WxSvc::Impl {
             AddCoord(url, atLat);
             url += L"&longitude=";
             AddCoord(url, atLon);
-            url += L"&current=temperature_2m,weather_code,is_day&hourly=temperature_2m,weather_code,is_day"
-                   L"&daily=temperature_2m_max,temperature_2m_min,weather_code&timezone=auto&forecast_days=6&forecast_hours=9";  // timezone=auto so "today" is local
+            url += L"&current=temperature_2m,weather_code,is_day,apparent_temperature,wind_speed_10m,relative_humidity_2m"
+                   L"&hourly=temperature_2m,weather_code,is_day,precipitation_probability,precipitation"
+                   L"&daily=temperature_2m_max,temperature_2m_min,weather_code,sunrise,sunset,precipitation_sum,precipitation_probability_max,uv_index_max&timezone=auto&forecast_days=6&forecast_hours=9";  // timezone=auto so "today" is local
             Wx w;
             if (!detail::HttpGet(url.c_str(), body, stop, request) || !ParseWx(body, w)) {  // HttpGet clears body first
                 OutputDebugStringW(L"[sys] weather: forecast failed\n");
                 return;
             }
             w.place = place;
+            w.at = GetTickCount64();
             {
                 std::lock_guard<std::mutex> lock(m);
                 data = std::move(w);

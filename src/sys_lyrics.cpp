@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <ctime>
 #include <chrono>
 #include <cmath>
@@ -10,18 +12,27 @@
 #include <cwctype>
 #include <deque>
 #include <mutex>
+#include <random>
 #include <thread>
+#include <tuple>
 
 #include "inflate.h"
 #include "sys.h"
 
 namespace sys {
+namespace detail { // sys_net.cpp: HttpGet that also gives the status, 0 if unanswered, and how many seconds a busy server asks to wait
+bool HttpAsk(const wchar_t* url, std::string& body, std::atomic<bool>& stop, std::atomic<void*>& slot, size_t maxBytes, std::wstring* redirect, DWORD* answered,
+             DWORD* retrySec);
+}
 namespace {
 
-constexpr wchar_t kApi[] = L"https://lrclib.net/api/"; // free, open, no key; asks only for a user agent
+constexpr wchar_t kApi[] = L"https://lrclib.net/api/"; // free, open, no key; asks for a user agent saying who we are, and to wait when it says so
 constexpr size_t kMaxBody = 4u << 20; // search results carry every candidate's full lyrics
 constexpr size_t kKeep = 12; // songs remembered, so going back and forth costs nothing
-constexpr DWORD kBusyWaitMs = 1500; // the service answers 503 when busy: one more try after a breath
+constexpr DWORD kBusyWaitMs = 1500; // a miss, or busy without saying for how long: one more try after a breath
+constexpr DWORD kRetryMaxSec = 10; // asked to wait longer than this, the song goes on without that source
+constexpr DWORD kRetrySpread = 30; // percent added at random to a wait, so everyone turned away doesn't come back at once
+constexpr DWORD kPauseStepMs = 50; // how soon a wait notices it's no longer needed
 constexpr ULONGLONG kFailWaitMs = 15000; // a song no source answered for is asked again after this
 constexpr int kFailSteps = 4; // each miss in a row waits four times longer, up to this many times
 constexpr size_t kMaxRow = 2000, kMaxLines = 5000; // a lyric line and a song, generously; anything bigger is hostile
@@ -32,6 +43,16 @@ constexpr double kForeign = 0.1; // a latin title's lyrics with less latin than 
 constexpr auto kVerdictWait = std::chrono::seconds(4); // lyrics found elsewhere wait this long for lrclib to say the song is instrumental
 constexpr double kAgreeSec = 1.0; // two copies' lines this close in time are the same moment of the song
 constexpr double kAgreeMin = 0.7; // copies sharing less of their lines than this are timed to different things
+constexpr double kStepMin = 0.9; // a copy's words must keep this share of its lines on time, and a worded copy this share of the best one's
+constexpr size_t kMaxWords = 400; // timed words in a line
+constexpr double kHeldMax = 30; // seconds: no word is sung longer
+constexpr double kGapHeld = 1.5; // without a length of its own a word fills the gap to the next, up to this: past it, it's a pause
+constexpr double kLastWord = 0.45, kLastHeld = 6; // a line's last word is sung at least, and at most, this long
+constexpr double kSecondSec = 0.3; // a pronunciation or translation this close in time belongs to the line
+constexpr double kSecondMin = 0.6; // a set matching less of the lines than this is for another cut
+constexpr size_t kSecondNear = 8; // lines looked at for each, so a hostile file can't make it slow
+constexpr double kSecondWords = 0.6; // between two sources the line must also be about as long: one may split what the other keeps whole
+constexpr size_t kKanaShare = 10; // one kana to this many chinese characters already makes it japanese
 constexpr size_t kMaxCopies = 12, kMaxVersions = 6; // copies of one song compared, and offered by hand
 
 std::string Utf8(const std::wstring& w) {
@@ -67,6 +88,62 @@ std::wstring Trim(const std::wstring& s) {
     while (a < b && std::iswspace(s[a])) ++a;
     while (b > a && std::iswspace(s[b - 1])) --b;
     return s.substr(a, b - a);
+}
+
+// ---- which scripts lyrics are in, and which this pc's languages use ----
+enum Script { kScNone, kScLatin, kScGreek, kScCyrillic, kScHebrew, kScArabic, kScDevanagari, kScThai, kScKana, kScHangul, kScHan, kScripts };
+
+Script ScriptOf(wchar_t c) {
+    struct Range {
+        wchar_t lo, hi;
+        Script script;
+    };
+    static constexpr Range kRanges[] = {{L'A', L'Z', kScLatin},         {L'a', L'z', kScLatin},         {0x00C0, 0x024F, kScLatin},  {0x0370, 0x03FF, kScGreek},  {0x0400, 0x052F, kScCyrillic},
+                                        {0x0590, 0x05FF, kScHebrew},    {0x0600, 0x077F, kScArabic},    {0x0900, 0x097F, kScDevanagari}, {0x0E00, 0x0E7F, kScThai}, {0x1100, 0x11FF, kScHangul},
+                                        {0x1E00, 0x1EFF, kScLatin},     {0x3041, 0x30FF, kScKana},      {0x3400, 0x9FFF, kScHan},    {0xAC00, 0xD7A3, kScHangul}};
+    for (const Range& r : kRanges)
+        if (c >= r.lo && c <= r.hi) return r.script;
+    return kScNone;
+}
+
+const std::wstring& MyScripts() { // "Latn;Hani;Jpan;": every script the languages added to windows are written in
+    static const std::wstring all = [] {
+        std::wstring out;
+        auto add = [&](const wchar_t* tag) {
+            wchar_t scripts[64] = {};
+            if (GetLocaleInfoEx(tag, LOCALE_SSCRIPTS, scripts, 64) > 0) out += scripts;
+        };
+        auto each = [&](const wchar_t* list, size_t cap) { // strings one after another, an empty one ends them
+            for (size_t i = 0; i < cap && list[i]; i += wcslen(list + i) + 1) add(list + i);
+        };
+        wchar_t buf[1024] = {};
+        DWORD bytes = sizeof(buf) - 2 * sizeof(wchar_t);
+        if (RegGetValueW(HKEY_CURRENT_USER, L"Control Panel\\International\\User Profile", L"Languages", RRF_RT_REG_MULTI_SZ, nullptr, buf, &bytes) == ERROR_SUCCESS) each(buf, 1024);
+        wchar_t ui[512] = {};
+        ULONG count = 0, chars = 512;
+        if (GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &count, ui, &chars)) each(ui, 512);
+        add(LOCALE_NAME_USER_DEFAULT);
+        return out;
+    }();
+    return all;
+}
+
+bool Foreign(const std::vector<LyricLine>& lines) { // mostly in a script nobody here was said to read
+    size_t n[kScripts] = {}, letters = 0;
+    for (const LyricLine& l : lines)
+        for (wchar_t c : l.text) ++n[ScriptOf(c)];
+    int top = kScGreek;
+    for (int i = kScLatin; i < kScripts; ++i) {
+        letters += n[i];
+        if (i > top && n[i] > n[top]) top = i;
+    }
+    if ((letters - n[kScLatin]) * 2 <= letters) return false;
+    if (top == kScHan && n[kScKana] * kKanaShare >= n[kScHan]) top = kScKana;
+    const std::wstring& mine = MyScripts();
+    auto reads = [&](const wchar_t* script) { return mine.find(script) != std::wstring::npos; };
+    if (top == kScHan) return !reads(L"Hans") && !reads(L"Hant") && !reads(L"Jpan"); // korean lists chinese characters too, but isn't written in them today
+    static const wchar_t* const kCodes[kScripts] = {L"", L"Latn", L"Grek", L"Cyrl", L"Hebr", L"Arab", L"Deva", L"Thai", L"Kana", L"Hang", L"Hani"};
+    return !reads(kCodes[top]);
 }
 
 std::wstring Lower(std::wstring s) {
@@ -123,7 +200,10 @@ std::string ToUtf8(const std::wstring& w) {
 // thread (a timing nudge writes from the ui, rarely). A song with no lyrics is believed for 3 days, then asked again.
 constexpr size_t kDiskKeep = 300;
 constexpr long long kNoneDays = 3;
-constexpr char kDiskMagic[] = "ALYR3"; // 3: machine hums filtered; what the looser lookups saved is looked up again
+constexpr char kDiskMagic[] = "ALYR4"; // 4: how long each word is held
+constexpr long long kDiskForm = 1; // the fifth number of a file: 1, its lines carry their pronunciation and translation. without it, shown and looked up again once
+constexpr char kDiskMagic3[] = "ALYR3"; // before that: read for its nudge and hand-picked lyrics, the rest looked up again
+constexpr wchar_t kDiskExt[] = L".ly4", kDiskExt3[] = L".lyr"; // a name of its own: an older version never sees the new files, so it can't write over them
 
 std::wstring DiskDir() {
     wchar_t base[MAX_PATH];
@@ -141,30 +221,39 @@ const std::wstring& Disk() {
     return dir;
 }
 
-std::wstring DiskPath(const std::wstring& key) {
+std::wstring DiskPath(const std::wstring& key, const wchar_t* ext = kDiskExt) {
     if (Disk().empty()) return {};
     uint64_t h = 1469598103934665603ull; // fnv-1a 64
     for (wchar_t c : key) h = (h ^ (uint16_t)c) * 1099511628211ull;
     wchar_t name[24];
-    swprintf_s(name, L"%016llx.lyr", (unsigned long long)h);
-    return Disk() + L"\\" + name;
+    swprintf_s(name, L"%016llx", (unsigned long long)h);
+    return Disk() + L"\\" + name + ext;
 }
 
 long long NowDays() { return (long long)(time(nullptr) / 86400); }
 
+float Held(double sec) { return sec > 0 ? (float)(std::min)(sec, kHeldMax) : 0.0f; } // a length from outside: nothing negative, nan or endless
+
+std::string Cell(std::wstring s) { // a text between tabs
+    std::replace(s.begin(), s.end(), L'\t', L' '); // one for one: the words' places in it hold
+    return ToUtf8(s);
+}
+
 void DiskSave(const Lyrics& d) {
     std::wstring path = DiskPath(d.key);
     if (path.empty()) return;
-    std::string out = std::string(kDiskMagic) + "\n" +ToUtf8(d.key) + "\n" + std::to_string(d.offsetMs) + " " + std::to_string(NowDays()) + " " + std::to_string(d.lines.size()) + (d.chosen ? " 1" : "") + "\n";
+    std::string out = std::string(kDiskMagic) + "\n" +ToUtf8(d.key) + "\n" + std::to_string(d.offsetMs) + " " + std::to_string(NowDays()) + " " + std::to_string(d.lines.size()) + (d.chosen ? " 1 " : " 0 ") + std::to_string(d.aged ? 0 : kDiskForm) + "\n";
     for (const LyricLine& l : d.lines) {
         char head[64];
         snprintf(head, sizeof(head), "%.3f %.3f %zu", l.start, l.end, l.words.size());
         out += head;
         for (const auto& w : l.words) {
-            snprintf(head, sizeof(head), " %.3f %d", w.first, w.second);
+            snprintf(head, sizeof(head), " %.3f %d %.3f", w.at, w.offset, w.held);
             out += head;
         }
-        out += "\t" + ToUtf8(l.text) + "\n";
+        out += "\t" + Cell(l.text);
+        if (!l.said.empty() || !l.meant.empty()) out += "\t" + Cell(l.said) + "\t" + Cell(l.meant);
+        out += "\n";
     }
     std::wstring tmp = path + L".tmp"; // whole or nothing: written aside, then swapped in
     HANDLE f = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -183,7 +272,7 @@ void DiskPrune() { // the least recently played go once there are more than kDis
     };
     std::vector<Entry> all;
     WIN32_FIND_DATAW fd;
-    HANDLE h = FindFirstFileW((Disk() + L"\\*.lyr").c_str(), &fd);
+    HANDLE h = FindFirstFileW((Disk() + L"\\*.ly?").c_str(), &fd); // the older version's too
     if (h == INVALID_HANDLE_VALUE) return;
     do all.push_back({fd.cFileName, fd.ftLastWriteTime});
     while (FindNextFileW(h, &fd) && all.size() < 4096);
@@ -193,8 +282,8 @@ void DiskPrune() { // the least recently played go once there are more than kDis
     for (size_t i = 0; i + kDiskKeep < all.size(); ++i) DeleteFileW((Disk() + L"\\" + all[i].name).c_str());
 }
 
-std::shared_ptr<Lyrics> DiskLoad(const std::wstring& key) { // null when not there, stale or not this song
-    std::wstring path = DiskPath(key);
+std::shared_ptr<Lyrics> DiskRead(const std::wstring& key, bool v3, bool& plain) { // null when not there, stale or not this song; plain: saved before second lines were
+    std::wstring path = DiskPath(key, v3 ? kDiskExt3 : kDiskExt);
     if (path.empty()) return nullptr;
     HANDLE f = CreateFileW(path.c_str(), GENERIC_READ | FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (f == INVALID_HANDLE_VALUE) return nullptr;
@@ -210,14 +299,16 @@ std::shared_ptr<Lyrics> DiskLoad(const std::wstring& key) { // null when not the
     SetFileTime(f, nullptr, nullptr, &now); // played = recent: it outlives the songs not heard in a while
     CloseHandle(f);
     size_t a = in.find('\n'), b = a == std::string::npos ? a : in.find('\n', a + 1), c = b == std::string::npos ? b : in.find('\n', b + 1);
-    if (c == std::string::npos || in.compare(0, a, kDiskMagic) != 0 || Wide(in.substr(a + 1, b - a - 1)) != key) return nullptr;
-    long long offset = 0, day = 0, count = 0, chosen = 0;
-    std::string numbers = in.substr(b + 1, c - b - 1); // this line alone: a fourth number may not be there, and the first lyric line's must not stand in for it
-    if (sscanf_s(numbers.c_str(), "%lld %lld %lld %lld", &offset, &day, &count, &chosen) < 3 || count < 0 || count > (long long)kMaxLines) return nullptr;
+    if (c == std::string::npos || in.compare(0, a, v3 ? kDiskMagic3 : kDiskMagic) != 0 || Wide(in.substr(a + 1, b - a - 1)) != key) return nullptr;
+    long long offset = 0, day = 0, count = 0, chosen = 0, form = 0;
+    std::string numbers = in.substr(b + 1, c - b - 1); // this line alone: a fourth and fifth number may not be there, and the first lyric line's must not stand in for it
+    if (sscanf_s(numbers.c_str(), "%lld %lld %lld %lld %lld", &offset, &day, &count, &chosen, &form) < 3 || count < 0 || count > (long long)kMaxLines) return nullptr;
     if (count == 0 && !chosen && NowDays() - day > kNoneDays) return nullptr; // "none" is only believed for a few days, unless it was asked for
+    plain = form < kDiskForm;
     auto doc = std::make_shared<Lyrics>();
     doc->key = key;
     doc->done = true;
+    doc->aged = plain;
     doc->chosen = chosen != 0;
     doc->offsetMs = (int)(std::clamp)(offset, -5000LL, 5000LL);
     for (size_t pos = c + 1; pos < in.size() && (long long)doc->lines.size() < count;) {
@@ -227,21 +318,37 @@ std::shared_ptr<Lyrics> DiskLoad(const std::wstring& key) { // null when not the
         LyricLine l;
         size_t words = 0;
         int used = 0;
-        if (sscanf_s(head.c_str(), "%lf %lf %zu%n", &l.start, &l.end, &words, &used) < 3 || words > 400) break;
+        if (sscanf_s(head.c_str(), "%lf %lf %zu%n", &l.start, &l.end, &words, &used) < 3 || words > kMaxWords) break;
         const char* p = head.c_str() + used;
         for (size_t k = 0; k < words; ++k) {
-            double at = 0;
+            double at = 0, held = 0;
             int off = 0, n = 0;
-            if (sscanf_s(p, " %lf %d%n", &at, &off, &n) < 2) break;
-            l.words.push_back({at, off});
+            if (v3 ? sscanf_s(p, " %lf %d%n", &at, &off, &n) < 2 : sscanf_s(p, " %lf %d %lf%n", &at, &off, &held, &n) < 3) break;
+            l.words.push_back({at, off, Held(held)});
             p += n;
         }
-        l.text = Wide(in.substr(tab + 1, end - tab - 1));
-        for (auto& w : l.words) w.second = (std::clamp)(w.second, 0, (int)l.text.size());
+        std::string texts = in.substr(tab + 1, end - tab - 1);
+        size_t t1 = plain ? std::string::npos : texts.find('\t'), t2 = t1 == std::string::npos ? t1 : texts.find('\t', t1 + 1);
+        if (t2 != std::string::npos) {
+            l.said = Wide(texts.substr(t1 + 1, t2 - t1 - 1));
+            l.meant = Wide(texts.substr(t2 + 1));
+            texts.resize(t1);
+        }
+        l.text = Wide(texts);
+        for (Word& w : l.words) w.offset = (std::clamp)(w.offset, 0, (int)l.text.size());
         doc->lines.push_back(std::move(l));
         pos = end + 1;
     }
     if ((long long)doc->lines.size() != count) return nullptr; // cut short: look it up again
+    return doc;
+}
+
+std::shared_ptr<Lyrics> DiskLoad(const std::wstring& key, bool& stale) { // stale: saved before word lengths or second lines, good to show while it's looked up again
+    stale = false;
+    bool plain = true;
+    auto doc = DiskRead(key, false, plain);
+    if (!doc) doc = DiskRead(key, true, plain);
+    stale = doc && plain && !doc->chosen && !doc->lines.empty(); // picked by hand, or known to have none: as good as it was
     return doc;
 }
 
@@ -565,7 +672,7 @@ LyricLine ParseText(const std::wstring& rest) { // the words after the line stam
                     line.text += L' ';
                     ++j;
                 }
-                line.words.push_back({t, (int)line.text.size()});
+                line.words.push_back({t, (int)line.text.size(), 0});
                 k = j;
                 continue;
             }
@@ -576,7 +683,7 @@ LyricLine ParseText(const std::wstring& rest) { // the words after the line stam
     size_t lead = 0;
     while (lead < line.text.size() && std::iswspace(line.text[lead])) ++lead;
     line.text = Trim(line.text);
-    for (auto& w : line.words) w.second = (std::clamp)(w.second - (int)lead, 0, (int)line.text.size());
+    for (Word& w : line.words) w.offset = (std::clamp)(w.offset - (int)lead, 0, (int)line.text.size());
     return line;
 }
 
@@ -601,12 +708,13 @@ std::vector<LyricLine> ParseTimed(const std::wstring& doc, wchar_t open, bool re
         for (size_t k = rb + 1; k < row.size();) {
             size_t e = k + 1, commas = 0; // a timing tuple is digits and two commas, nothing else: "(Yeah)" in the words stays words
             while (e < row.size() && e - k < 32 && (std::iswdigit(row[e]) || row[e] == L',')) commas += row[e++] == L',';
-            if (row[k] != open || e >= row.size() || row[e] != close || commas != 2 || line.words.size() >= 400) {
+            if (row[k] != open || e >= row.size() || row[e] != close || commas != 2 || line.words.size() >= kMaxWords) {
                 if (!line.words.empty()) line.text += row[k]; // part of the last word
                 ++k;
                 continue;
             }
             double at = _wtof(row.c_str() + k + 1) / 1000 + (relative ? line.start : 0);
+            float held = Held(_wtof(row.c_str() + row.find(L',', k) + 1) / 1000); // the tuple's second number
             size_t j = e + 1;
             std::wstring word;
             while (j < row.size() && row[j] != L'\r') { // up to the next real tuple
@@ -621,7 +729,7 @@ std::vector<LyricLine> ParseTimed(const std::wstring& doc, wchar_t open, bool re
                 if (open == L'(' && !line.text.empty() && Latin(line.text.back()) && Latin(word.front())) line.text += L' '; // yrc drops some spaces between words
                 size_t lead = 0;
                 while (lead < word.size() && word[lead] == L' ') ++lead, line.text += L' ';
-                line.words.push_back({at, (int)line.text.size()});
+                line.words.push_back({at, (int)line.text.size(), held});
                 line.text += word.substr(lead);
             }
             k = j;
@@ -629,9 +737,10 @@ std::vector<LyricLine> ParseTimed(const std::wstring& doc, wchar_t open, bool re
         size_t lead = 0;
         while (lead < line.text.size() && std::iswspace(line.text[lead])) ++lead;
         line.text = Trim(line.text);
-        for (auto& w : line.words) w.second = (std::clamp)(w.second - (int)lead, 0, (int)line.text.size());
+        for (Word& w : line.words) w.offset = (std::clamp)(w.offset - (int)lead, 0, (int)line.text.size());
         if (line.text.empty() || Noise(line.text)) continue;
         if (line.end <= line.start) line.end = line.start + 2;
+        line.end = (std::max)(line.end, line.words.back().at + (std::min)((double)line.words.back().held, kLastHeld)); // a last word held past the line's own length is still sung; text here always has a word
         out.push_back(std::move(line));
     }
     std::stable_sort(out.begin(), out.end(), [](const LyricLine& a, const LyricLine& b) { return a.start < b.start; });
@@ -682,9 +791,23 @@ void Placeholder(LyricLine& l) {
     for (const Beat& b : beats) total += b.weight;
     double span = (std::max)(0.3, l.end - l.start), t = l.start;
     for (const Beat& b : beats) {
-        l.words.push_back({t, b.at});
+        l.words.push_back({t, b.at, 0});
         t += span * b.weight / total;
     }
+}
+
+bool Timed(const std::vector<LyricLine>& lines) { // real word timing on most lines, told from the beats Placeholder guessed
+    constexpr double kSame = 0.005; // seconds: the disk keeps milliseconds
+    size_t n = 0;
+    for (const LyricLine& l : lines) {
+        if (l.words.empty()) continue;
+        LyricLine guess;
+        guess.start = l.start, guess.end = l.end, guess.text = l.text;
+        Placeholder(guess);
+        bool same = std::equal(l.words.begin(), l.words.end(), guess.words.begin(), guess.words.end(), [](const Word& a, const Word& b) { return a.offset == b.offset && std::fabs(a.at - b.at) < kSame; });
+        if (!same) ++n;
+    }
+    return !lines.empty() && n * 2 >= lines.size();
 }
 
 std::vector<LyricLine> ParseLrc(const std::wstring& lrc) {
@@ -718,12 +841,257 @@ std::vector<LyricLine> ParseLrc(const std::wstring& lrc) {
         l.start = raw[k].first;
         double next = k + 1 < raw.size() ? raw[k + 1].first : l.start + 6, room = (std::max)(0.3, next - l.start - 0.05);
         double sing = (std::max)(1.0, l.text.size() * 0.085); // roughly how long it takes to sing
-        if (!l.words.empty()) sing = (std::max)(sing, l.words.back().first - l.start + 0.45);
+        if (!l.words.empty()) sing = (std::max)(sing, l.words.back().at - l.start + kLastWord);
         else sing = (std::max)(sing, (std::min)(room * 0.82, sing * 2.2)); // no word timing: the song's own pace, most of the way to the next line, so slow songs don't race ahead
         l.end = l.start + (std::min)(room, sing);
         out.push_back(std::move(l));
     }
     return out;
+}
+
+// ---- the second line under a lyric: how it's said, and what it means ----
+bool Spelled(const std::wstring& text) { // has letters a latin reader can't sound out: only those lines have a pronunciation to wait for
+    return std::any_of(text.begin(), text.end(), [](wchar_t c) { return ScriptOf(c) > kScLatin; });
+}
+
+std::wstring OneLine(const std::wstring& s) { // text from outside: no breaks, no controls, nothing that turns the line around
+    std::wstring out;
+    for (wchar_t c : s) {
+        if (c < 0x20 || (c >= 0x7F && c < 0xA0) || c == 0x2028 || c == 0x2029) out += L' ';
+        else if (!((c >= 0x202A && c <= 0x202E) || (c >= 0x2066 && c <= 0x2069))) out += c;
+    }
+    return Trim(out);
+}
+
+bool AsLong(const std::wstring& a, const std::wstring& b) { // two spellings of one line come out about as long
+    size_t x = Fold(a).size(), y = Fold(b).size();
+    return (std::min)(x, y) >= (std::max)(x, y) * kSecondWords;
+}
+
+// Hangs one set of second lines on the sung ones by their start, the nearest first and each used once. false: it's for another cut, and nothing is kept.
+bool Attach(std::vector<LyricLine>& to, const std::vector<LyricLine>& from, std::wstring LyricLine::*src, std::wstring LyricLine::*dst, bool otherCopy) {
+    constexpr size_t kFree = (size_t)-1;
+    struct Pair {
+        double off;
+        size_t to, from;
+    };
+    std::vector<Pair> pairs;
+    size_t lo = 0, need = 0, hit = 0;
+    for (size_t i = 0; i < to.size(); ++i) {
+        if (dst == &LyricLine::said && !Spelled(to[i].text)) continue;
+        ++need;
+        while (lo < from.size() && from[lo].start < to[i].start - kSecondSec) ++lo;
+        for (size_t j = lo; j < from.size() && j - lo < kSecondNear && from[j].start <= to[i].start + kSecondSec; ++j)
+            if (!(from[j].*src).empty() && (!otherCopy || AsLong(to[i].text, from[j].text))) pairs.push_back({std::fabs(from[j].start - to[i].start), i, j});
+    }
+    std::sort(pairs.begin(), pairs.end(), [](const Pair& a, const Pair& b) { return std::tie(a.off, a.to, a.from) < std::tie(b.off, b.to, b.from); });
+    std::vector<size_t> got(to.size(), kFree);
+    std::vector<char> used(from.size(), 0);
+    for (const Pair& p : pairs) {
+        if (got[p.to] != kFree || used[p.from]) continue;
+        got[p.to] = p.from;
+        used[p.from] = 1;
+        ++hit;
+    }
+    if (!hit || hit < need * kSecondMin) return false;
+    for (size_t i = 0; i < to.size(); ++i) {
+        if (got[i] == kFree) continue;
+        std::wstring text = OneLine(from[got[i]].*src);
+        if (!text.empty() && Fold(text) != Fold(to[i].text)) to[i].*dst = std::move(text); // the line said over again adds nothing
+    }
+    return true;
+}
+
+void Seconds(std::vector<LyricLine>& lines, const Val& doc, bool worded) { // netease's own, in the same answer; the word-timed copy has sets on its clock
+    for (auto [timed, plain, field] : {std::tuple{"yromalrc", "romalrc", &LyricLine::said}, std::tuple{"ytlrc", "tlyric", &LyricLine::meant}})
+        for (const char* key : {timed, plain}) {
+            const Val* v = key == timed && !worded ? nullptr : doc[key];
+            if (!v) continue;
+            auto from = ParseLrc(Wide(v->Text("lyric")));
+            if (std::none_of(from.begin(), from.end(), [](const LyricLine& l) { return Machine(l.text); }) && Attach(lines, from, &LyricLine::text, field, false)) break;
+        }
+}
+
+bool Has(const std::vector<LyricLine>& lines, std::wstring LyricLine::*field) {
+    return std::any_of(lines.begin(), lines.end(), [&](const LyricLine& l) { return !(l.*field).empty(); });
+}
+
+// lrclib's "lyricsfile": yaml, read a line at a time in the one shape the service writes. "lines:", then "- text/start_ms/end_ms/words" for
+// each line and "  - text/start_ms" for each word. Keys it doesn't know are passed over; any other surprise fails the whole file.
+struct WordFile {
+    struct Part {
+        std::wstring text;
+        double at = -1, end = -1; // seconds, -1 not given
+    };
+    std::vector<LyricLine> out;
+    Part line;
+    std::vector<Part> words;
+    bool open = false, inWords = false, crowded = false, ended = false; // crowded: more words than a line can have; ended: past the lines
+    int skip = -1; // how far in an unknown key stood: what's under it is passed over
+
+    static bool Quoted(const std::string& v, std::string& text) { // "with \\ escapes"
+        size_t i = 1;
+        for (; i < v.size() && v[i] != '"'; ++i) {
+            if (v[i] != '\\') {
+                text += v[i];
+                continue;
+            }
+            if (++i >= v.size()) return false;
+            char e = v[i];
+            if (int digits = e == 'x' ? 2 : e == 'u' ? 4 : e == 'U' ? 8 : 0) {
+                unsigned cp = 0;
+                for (; digits > 0; --digits) {
+                    if (++i >= v.size() || !std::isxdigit((unsigned char)v[i])) return false;
+                    char h = v[i];
+                    cp = cp * 16 + (h <= '9' ? h - '0' : (h | 32) - 'a' + 10);
+                }
+                if (cp > 0x10FFFF) return false;
+                PutUtf8(text, cp);
+            } else if (std::strchr("\"\\/ ", e)) {
+                text += e;
+            } else if (std::strchr("ntrabefv0N_LP", e)) {
+                text += ' '; // breaks and controls: nothing to show
+            } else {
+                return false;
+            }
+        }
+        return i + 1 == v.size(); // the closing quote ends the line
+    }
+
+    static bool Scalar(const std::string& v, std::wstring& text) { // plain, 'single' or "double" quoted, on one line
+        std::string s;
+        if (v.empty() || v == "~" || v == "null") {
+            text.clear();
+            return true;
+        }
+        if (v[0] == '"') {
+            if (!Quoted(v, s)) return false;
+        } else if (v[0] == '\'') {
+            if (v.size() < 2 || v.back() != '\'') return false;
+            for (size_t i = 1; i + 1 < v.size(); ++i) {
+                if (v[i] == '\'' && (++i + 1 >= v.size() || v[i] != '\'')) return false; // two in a row are one that's meant, one alone would end it early
+                s += v[i];
+            }
+        } else {
+            if (std::strchr("[]{}&*!|>%@`#,", v[0]) || v.find(": ") != std::string::npos || v.find(" #") != std::string::npos) return false; // folded, tagged, commented: not how it writes words
+            s = v;
+        }
+        text = Wide(s);
+        for (wchar_t& c : text)
+            if (c < 0x20) c = L' ';
+        return text.size() <= kMaxRow;
+    }
+
+    static bool Ms(const std::string& v, double& sec) {
+        if (v.empty() || v == "~" || v == "null") return true; // not timed
+        if (v.size() > 8 || v.find_first_not_of("0123456789") != std::string::npos) return false;
+        sec = std::atoi(v.c_str()) / 1000.0;
+        return true;
+    }
+
+    static bool Place(LyricLine& l, const std::vector<Part>& sung) { // finds each word in the line and gives it its length; false if they tell another story
+        size_t at = 0;
+        for (const Part& p : sung) {
+            std::wstring w = Trim(p.text);
+            if (w.empty()) continue;
+            while (at < l.text.size() && std::iswspace(l.text[at])) ++at;
+            if (p.at < 0 || (!l.words.empty() && p.at < l.words.back().at) || l.text.compare(at, w.size(), w) != 0) return false;
+            if (!l.words.empty() && l.words.back().held <= 0) l.words.back().held = Held((std::min)(p.at - l.words.back().at, kGapHeld));
+            l.words.push_back({p.at, (int)at, Held(p.end - p.at)});
+            at += w.size();
+        }
+        if (l.words.empty()) return false;
+        Word& last = l.words.back();
+        l.end = (std::clamp)(l.end, last.at + (std::clamp)((double)last.held, kLastWord, kLastHeld), last.at + kLastHeld); // the file often ends a line where its last word starts
+        if (last.held <= 0) last.held = Held(l.end - last.at);
+        return true;
+    }
+
+    bool Close() { // the line gathered so far is whole
+        if (!open) return true;
+        open = false;
+        if (line.at < 0 || out.size() >= kMaxLines) return false;
+        LyricLine l;
+        l.start = line.at;
+        l.end = line.end;
+        l.text = Trim(line.text);
+        if (l.text.empty() || Noise(l.text) || l.text.find_first_not_of(L"()[] ") == std::wstring::npos) return true; // the same ones ParseLrc leaves out
+        if (crowded || !Place(l, words)) {
+            l.words.clear(); // this line lights by its guessed beats
+            if (l.end <= l.start) l.end = l.start + 2;
+        }
+        out.push_back(std::move(l));
+        return true;
+    }
+
+    bool Field(const std::string& body, int in) { // "key: value" of a line (2 in) or of a word (4 in)
+        size_t colon = body.find(':');
+        if (colon == std::string::npos || colon == 0 || (colon + 1 < body.size() && body[colon + 1] != ' ')) return false;
+        std::string key = body.substr(0, colon);
+        for (char c : key)
+            if (!std::isalnum((unsigned char)c) && c != '_') return false;
+        size_t a = body.find_first_not_of(' ', colon + 1);
+        std::string v = a == std::string::npos ? std::string() : body.substr(a);
+        Part& p = in == 2 ? line : words.back();
+        if (key == "text") return Scalar(v, p.text);
+        if (key == "start_ms") return Ms(v, p.at);
+        if (key == "end_ms") return Ms(v, p.end);
+        if (key == "words" && in == 2) {
+            inWords = v.empty();
+            return inWords || v == "[]" || v == "null" || v == "~";
+        }
+        skip = in;
+        return true;
+    }
+
+    bool Row(const std::string& row) {
+        size_t in = row.find_first_not_of(' ');
+        if (in == std::string::npos || row[in] == '#') return true;
+        bool dash = row.compare(in, 2, "- ") == 0;
+        if (skip >= 0) {
+            if ((int)in > skip || ((int)in == skip && dash)) return true;
+            skip = -1;
+        }
+        if (!dash) {
+            if (in == 0) return ended = true; // the next section
+            if (in == 2 && open) inWords = false;
+            else if (in != 4 || !inWords || words.empty()) return false;
+            return Field(row.substr(in), (int)in);
+        }
+        if (in == 0) {
+            if (!Close()) return false;
+            line = {};
+            words.clear();
+            open = true;
+            inWords = crowded = false;
+        } else if (in == 2 && open && inWords) {
+            if (words.size() < kMaxWords) words.emplace_back();
+            else crowded = true;
+        } else {
+            return false;
+        }
+        return Field(row.substr(in + 2), (int)in + 2);
+    }
+};
+
+std::vector<LyricLine> ParseWordFile(const std::string& doc) { // empty when anything is off: the plain synced text does then
+    constexpr char kHead[] = "\nlines:";
+    size_t pos = doc.compare(0, sizeof(kHead) - 2, kHead + 1) == 0 ? 0 : doc.find(kHead);
+    if (pos == std::string::npos) return {};
+    pos += pos ? sizeof(kHead) - 1 : sizeof(kHead) - 2;
+    WordFile file;
+    for (bool first = true; pos < doc.size() && !file.ended; first = false) {
+        size_t nl = doc.find('\n', pos);
+        if (nl == std::string::npos) nl = doc.size();
+        if (nl - pos > kMaxRow * 4) return {}; // utf-8: up to four bytes a letter
+        std::string row = doc.substr(pos, nl - pos);
+        pos = nl + 1;
+        while (!row.empty() && (row.back() == '\r' || row.back() == ' ')) row.pop_back();
+        if (first ? !row.empty() : !file.Row(row)) return {}; // nothing follows "lines:" on its own line
+    }
+    if (!file.Close()) return {};
+    std::stable_sort(file.out.begin(), file.out.end(), [](const LyricLine& a, const LyricLine& b) { return a.start < b.start; });
+    return std::move(file.out);
 }
 
 }
@@ -744,6 +1112,13 @@ double OneWay(const std::vector<LyricLine>& a, const std::vector<LyricLine>& b) 
 
 double Agree(const std::vector<LyricLine>& a, const std::vector<LyricLine>& b) { return (std::max)(OneWay(a, b), OneWay(b, a)); } // one source may split lines another keeps whole
 
+bool InStep(const std::vector<LyricLine>& a, const std::vector<LyricLine>& b) { // the same lines, one for one, at the same moments
+    if (a.empty() || a.size() != b.size()) return false;
+    size_t hit = 0;
+    for (size_t i = 0; i < a.size(); ++i) hit += std::fabs(a[i].start - b[i].start) <= kAgreeSec;
+    return hit >= a.size() * kStepMin;
+}
+
 bool SameCopy(const std::vector<LyricLine>& a, const std::vector<LyricLine>& b) { // the service's many uploads of one file
     return a.size() == b.size() && !a.empty() && std::fabs(a.front().start - b.front().start) < 0.05 && std::fabs(a.back().start - b.back().start) < 0.05;
 }
@@ -757,6 +1132,12 @@ std::vector<int> ByAgreement(const Copies& all) { // most in step with the other
     for (size_t i = 0; i < all.size(); ++i) order[i] = (int)i;
     std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return score[a] > score[b]; });
     return order;
+}
+
+void Borrow(std::vector<LyricLine>& to, const std::vector<LyricLine>& from) { // another source's second lines, when the two copies keep the same time
+    if (OneWay(to, from) < kStepMin) return;
+    for (auto field : {&LyricLine::said, &LyricLine::meant})
+        if (!Has(to, field) && Has(from, field)) Attach(to, from, field, field, true);
 }
 
 }
@@ -785,6 +1166,7 @@ struct LyricSrc::Impl {
     struct Lane { // one per source, so the slower one can be cut off
         std::atomic<bool> halt{false};
         std::atomic<void*> req{nullptr};
+        ULONGLONG quiet = 0; // the service asked not to be asked before this tick, whichever song it was for
         Copies* gather = nullptr; // set: every copy that fits goes here, the search doesn't stop at the first
     };
     Lane lanes[3]; // lrclib, netease, kugou
@@ -795,10 +1177,25 @@ struct LyricSrc::Impl {
     };
     std::deque<Failed> failed; // songs no source could be reached for, not asked again for a while
 
+    bool WaitTill(const Lane& ln, ULONGLONG until) { // false when it's no longer worth waiting: shut down, cut off, or a newer song is up
+        for (ULONGLONG now = GetTickCount64(); now < until; now = GetTickCount64()) {
+            if (ln.halt.load() || (queued.load() && !ln.gather)) return false; // a menu's copies are kept for the song, so those are waited for
+            ::Sleep((DWORD)(std::min)((ULONGLONG)kPauseStepMs, until - now));
+        }
+        return !ln.halt.load();
+    }
+
     bool Get(Lane& ln, const std::wstring& url, std::string& body, int tries = 2) {
-        for (int i = 0; i < tries && !ln.halt.load(); ++i) {
-            if (i) ::Sleep(kBusyWaitMs);
-            if (detail::HttpGet(url.c_str(), body, ln.halt, ln.req, kMaxBody)) return true;
+        ULONGLONG until = ln.quiet;
+        if (until > GetTickCount64() + kRetryMaxSec * 1000) return false; // still told to stay away: the other sources decide
+        for (int i = 0; i < tries && WaitTill(ln, until); ++i) {
+            DWORD status = 0, after = 0;
+            if (detail::HttpAsk(url.c_str(), body, ln.halt, ln.req, kMaxBody, nullptr, &status, &after)) return true;
+            until = GetTickCount64() + kBusyWaitMs;
+            if (status != 429 && status != 503) continue;
+            if (after) until = GetTickCount64() + after * 1000ull + std::random_device{}() % (after * 10 * kRetrySpread + 1);
+            ln.quiet = until;
+            if (after > kRetryMaxSec) return false;
         }
         return false;
     }
@@ -840,7 +1237,9 @@ struct LyricSrc::Impl {
             if (o->Flag("instrumental")) ++bare, bareOff = (std::min)(bareOff, d);
             else if (!o->Text("syncedLyrics").empty()) synced.push_back({d, o});
         }
-        std::stable_sort(synced.begin(), synced.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+        std::stable_sort(synced.begin(), synced.end(), [](const auto& a, const auto& b) { // of two as near, the one with word timing: only so many are compared
+            return a.first != b.first ? a.first < b.first : a.second->Flag("hasWordSync") && !b.second->Flag("hasWordSync");
+        });
         if (bare && bare >= synced.size() && (synced.empty() || bareOff <= synced[0].first + kExactOff)) { // most copies, the nearest among them, say no words
             inst = true;
             return {};
@@ -849,13 +1248,21 @@ struct LyricSrc::Impl {
         for (const auto& [d, o] : synced) {
             if (fit.size() >= kMaxCopies) break;
             auto lines = ParseLrc(Wide(o->Text("syncedLyrics")));
+            if (o->Flag("hasWordSync")) // the same copy with a time for each word, if it's really the same
+                if (auto words = ParseWordFile(o->Text("lyricsfile")); Worded(words) && InStep(words, lines)) lines = std::move(words);
             if (Fits(lines, m, m.Exact(Wide(o->Text("trackName")), Names(Wide(o->Text("artistName")))))) fit.push_back(std::move(lines));
         }
         if (fit.empty()) return {};
         std::vector<int> order = ByAgreement(fit);
         if (gather)
             for (int i : order) gather->push_back(fit[i]);
-        return std::move(fit[order[0]]);
+        int best = order[0];
+        for (int i : order) // word timing wins among copies that tell the same story
+            if (Worded(fit[i]) && Agree(fit[i], fit[order[0]]) >= kStepMin) {
+                best = i;
+                break;
+            }
+        return std::move(fit[best]);
     }
 
     std::vector<LyricLine> Netease(Lane& ln, const std::wstring& title, const std::wstring& artist, const Match& m, bool& reached, bool& inst) { // strong on hip-hop and pop
@@ -905,6 +1312,7 @@ struct LyricSrc::Impl {
             if (const Val* yrc = doc["yrc"]) { // word-timed, when they have it
                 auto words = ParseTimed(Wide(yrc->Text("lyric")), L'(', false);
                 if (Fits(words, m, exact)) {
+                    Seconds(words, doc, true);
                     if (!ln.gather) return words;
                     ln.gather->push_back(std::move(words));
                     continue;
@@ -913,6 +1321,7 @@ struct LyricSrc::Impl {
             const Val* lrc = doc["lrc"];
             auto lines = lrc ? ParseLrc(Wide(lrc->Text("lyric"))) : std::vector<LyricLine>{};
             if (Fits(lines, m, exact)) {
+                Seconds(lines, doc, false);
                 if (!ln.gather) return lines;
                 ln.gather->push_back(std::move(lines));
             }
@@ -1021,6 +1430,9 @@ struct LyricSrc::Impl {
     }
 
     void Keep(std::shared_ptr<Lyrics> doc) { // caller holds mu
+        doc->said = Has(doc->lines, &LyricLine::said);
+        doc->meant = Has(doc->lines, &LyricLine::meant);
+        doc->foreign = Foreign(doc->lines);
         kept.push_back(std::move(doc));
         if (kept.size() > kKeep) kept.pop_front();
     }
@@ -1059,7 +1471,7 @@ struct LyricSrc::Impl {
         {
             std::unique_lock g(m);
             auto found = [&](int k) { return out[k].done && !out[k].lines.empty(); };
-            auto worded = [&] { return (found(1) && Worded(out[1].lines)) || (found(2) && Worded(out[2].lines)); };
+            auto worded = [&] { return (found(0) && Worded(out[0].lines)) || (found(1) && Worded(out[1].lines)) || (found(2) && Worded(out[2].lines)); };
             auto all = [&] { return out[0].done && out[1].done && out[2].done; };
             auto bare = [&] { return out[0].inst || out[1].inst; }; // lrclib or netease say instrumental: nothing shows, not even early
             cv2.wait(g, [&] { return found(0) || found(1) || found(2) || bare() || all(); });
@@ -1075,7 +1487,7 @@ struct LyricSrc::Impl {
                         for (LyricLine& l : early->lines) Placeholder(l);
                         early->done = early->interim = true;
                         std::lock_guard lock(mu);
-                        Keep(std::move(early));
+                        if (std::none_of(kept.begin(), kept.end(), [&](const auto& d) { return d->key == a.key; })) Keep(std::move(early)); // not over what the disk had
                         break;
                     }
                 auto until = std::chrono::steady_clock::now() + std::chrono::seconds(25); // the early lines show meanwhile, so waiting costs nothing you can see
@@ -1094,7 +1506,7 @@ struct LyricSrc::Impl {
             return {};
         }
         int pick = -1;
-        for (int k : {1, 2, 0}) // word-timed first: netease's yrc, then kugou, then lrclib's rare enhanced lrc
+        for (int k : {1, 2, 0}) // word-timed first: netease's yrc, then kugou, then lrclib, whose words come without their lengths
             if (pick < 0 && Worded(out[k].lines)) pick = k;
         for (int k : {0, 1, 2}) // otherwise lrclib's lines are usually the finest
             if (pick < 0 && !out[k].lines.empty()) pick = k;
@@ -1103,6 +1515,7 @@ struct LyricSrc::Impl {
         if (!out[one].lines.empty() && !out[two].lines.empty() && Agree(out[one].lines, out[two].lines) >= kAgreeMin && Agree(out[pick].lines, out[one].lines) < kAgreeMin &&
             Agree(out[pick].lines, out[two].lines) < kAgreeMin) // the other two tell the same story and this one doesn't: nice word timing doesn't make it right
             pick = Worded(out[two].lines) && !Worded(out[one].lines) ? two : one;
+        if (pick != 1) Borrow(out[pick].lines, out[1].lines); // only netease has second lines
         for (LyricLine& l : out[pick].lines) Placeholder(l); // lines without word timing still light word by word
         return std::move(out[pick].lines);
     }
@@ -1135,11 +1548,19 @@ struct LyricSrc::Impl {
         std::vector<int> from;
         for (int k : {1, 2, 0}) // word-timed sources first where they tie
             for (auto& one : got[k]) {
-                if (std::none_of(all.begin(), all.end(), [&](const std::vector<LyricLine>& o) { return SameCopy(o, one); })) {
+                auto same = std::find_if(all.begin(), all.end(), [&](const std::vector<LyricLine>& o) { return SameCopy(o, one); });
+                if (same == all.end()) {
                     all.push_back(std::move(one));
                     from.push_back(k);
+                } else if (Worded(one) && !Worded(*same)) { // the same file, and this one knows its words
+                    Borrow(one, *same);
+                    from[same - all.begin()] = k;
+                    *same = std::move(one);
                 }
             }
+        for (size_t i = 0; i < all.size(); ++i) // a copy without second lines takes them from one of netease's that keeps its time
+            for (size_t j = 0; j < all.size(); ++j)
+                if (i != j && from[j] == 1) Borrow(all[i], all[j]);
         for (Lane& ln : lanes) ln.gather = nullptr;
         std::vector<int> order = ByAgreement(all);
         std::vector<LyricChoice> offered;
@@ -1182,7 +1603,7 @@ struct LyricSrc::Impl {
         doc->versions = n;
         int to = a.mode == Ask::kPick ? (a.pick < 0 ? n : (std::min)(a.pick, n)) : hidden ? 0 : at + 1; // the one past the end: no lyrics
         if (n == 0) { // nothing to offer: it stays as it was, and says so
-            if (now) doc->lines = now->lines, doc->offsetMs = now->offsetMs, doc->chosen = now->chosen;
+            if (now) doc->lines = now->lines, doc->offsetMs = now->offsetMs, doc->chosen = now->chosen, doc->aged = now->aged;
             doc->version = -1;
         } else {
             doc->chosen = true;
@@ -1201,6 +1622,7 @@ struct LyricSrc::Impl {
     }
 
     void Loop() {
+        MyScripts(); // read here once, not later under the lock
         for (;;) {
             Ask a;
             {
@@ -1223,14 +1645,21 @@ struct LyricSrc::Impl {
                 if (stop.load()) return;
                 continue;
             }
-            if (auto disk = DiskLoad(a.key)) { // played before: straight from disk, no network at all
+            bool stale = false;
+            std::shared_ptr<const Lyrics> old; // from an earlier version: shows at once, and stays if nothing better turns up
+            if (auto disk = DiskLoad(a.key, stale)) { // played before: straight from disk, no network at all
+                disk->interim = stale;
+                if (stale) old = disk;
                 std::lock_guard lock(mu);
-                busyKey.clear();
                 Keep(std::move(disk));
-                continue;
+                if (!stale) {
+                    busyKey.clear();
+                    continue;
+                }
             }
             auto doc = std::make_shared<Lyrics>();
             doc->key = a.key;
+            if (old) doc->offsetMs = old->offsetMs;
             bool reached = false;
             try {
                 doc->lines = Look(a, reached);
@@ -1238,6 +1667,8 @@ struct LyricSrc::Impl {
                 OutputDebugStringW(L"[sys] lyrics lookup failed\n");
             }
             doc->done = true;
+            bool spared = old && (doc->lines.empty() || (!reached && Timed(old->lines) && !Timed(doc->lines))); // nobody has it now, or the source with its word timing didn't answer: what was there is still right
+            if (spared) doc->lines = old->lines, doc->aged = !reached;
             {
                 std::lock_guard lock(mu);
                 busyKey.clear();
@@ -1264,6 +1695,7 @@ struct LyricSrc::Impl {
                 }
                 Keep(doc);
             }
+            if (spared && !reached && doc->offsetMs == old->offsetMs) continue; // offline: the old file stays, so it's asked again another day
             DiskSave(*doc); // next time this song plays, it's instant
             if (++saved % 16 == 1) DiskPrune(); // now and then, not every song
         }

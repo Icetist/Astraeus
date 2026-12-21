@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <ctime>
 
 #include "glyphs.h"
 #include "pages.h"
@@ -25,7 +26,7 @@ const Color kRecRed = Color::Rgb(0xFF4D4D); // the recording dot
 constexpr float kRecDot = 4.5f; // its radius, before the type scale
 constexpr float kSongLeast = 80; // a song's title is never squeezed below this, and never asks for more of the pill's own length
 constexpr float kShapeRate = 12, kShapeFlat = 8; // changing over between its two shapes
-constexpr float kBlurSigma = 22;
+constexpr float kBlurSigma = 22, kBlurSigmaPx = 1024; // on a picture this many pixels across: smaller ones blur less for the same look
 constexpr float kInkToBlack = 0.52f, kInkToWhite = 0.42f; // apart, so a mid gray wallpaper doesn't flip it back and forth
 constexpr float kTextBox = 16; // text box height at the base size
 
@@ -67,12 +68,14 @@ private:
     LONG refs = 1;
 };
 constexpr float kBaseThick = 34; // the thickness its type is designed at
-constexpr UINT kGlassMaxPx = 1024; // blurred anyway: a small decode
+constexpr UINT kGlassMaxPx = 512; // blurred anyway: a small decode, kept
+constexpr UINT64 kTexMem = 8ull << 20, kEditTexMem = 24ull << 20; // d2d's own cache at most: a pill's type and shapes, or a whole screen of the editor's
 constexpr float kArtInset = 8; // the cover: the pill's thickness less this
 constexpr UINT kCoverPx = 128; // a small square: no more is ever drawn
 constexpr float kBarW = 3.5f, kBarStep = 6, kBarLow = 3, kBarRise = 11; // the visualizer, as the small pill's
 constexpr int kBarCount = 4;
 constexpr UINT kBarsSync = 4; // vsyncs per frame while only they move: about 15 a second at 60 Hz, as the small pill's
+constexpr float kBarsWake = 0.02f; // the visualizer's level that counts as sound
 constexpr UINT_PTR kLyricTimer = 1, kTrimTimer = 2;
 constexpr ULONGLONG kFlickRestMs = 350; // a pause this long and a sideways swipe starts over, as the island's
 constexpr UINT kTrimMs = 3000; // resting this long: what showing up and the editor left behind goes back, as the small pill's
@@ -82,7 +85,7 @@ constexpr double kMidFade = 0.62; // seconds: a line hands over to the next, or 
 constexpr float kMidRise = 9; // the words drift up through the change, as a lyric sheet scrolls
 constexpr float kMidOut = 0.55f, kMidIn = 0.3f; // of the fade: the old is gone by this much; the new starts at this much, so they barely cross
 
-bool Stretchy(int kind) { return kind == Model::kDMusic || kind == Model::kDLyrics; } // a long title or line gives way
+bool Stretchy(int kind) { return kind == Model::kDMusic || kind == Model::kDLyrics || kind == Model::kDNext; } // a long title or line gives way
 
 bool In(const std::vector<int>& items, int kind) { return std::find(items.begin(), items.end(), kind) != items.end(); }
 
@@ -135,6 +138,33 @@ bool WallInfo(const RECT& mon, std::wstring& path, DWORD& pos, Color& solid) { /
     }
     if (path.empty()) path = theme::WallPath();
     return !path.empty();
+}
+
+std::wstring FileKey(const std::wstring& path) { // windows rewrites its copy of the wallpaper under the same name: the write time tells them apart
+    WIN32_FILE_ATTRIBUTE_DATA info{};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &info)) return path;
+    return path + L"|" + std::to_wstring(info.ftLastWriteTime.dwHighDateTime) + L"|" + std::to_wstring(info.ftLastWriteTime.dwLowDateTime);
+}
+
+ComPtr<IWICBitmapSource> Within(ComPtr<IWICBitmapSource> src, UINT maxPx) { // a jpeg's scaled decode only lands near the size asked for: brought down to it, or as it is when it fits
+    UINT w = 0, h = 0;
+    if (!src || FAILED(src->GetSize(&w, &h)) || w == 0 || h == 0) return nullptr;
+    UINT big = (std::max)(w, h);
+    if (big <= maxPx) return src;
+    ComPtr<IWICBitmapScaler> scaler;
+    ComPtr<IWICBitmap> out; // scaled for good: the bigger one can go
+    if (FAILED(gfx::Wic()->CreateBitmapScaler(&scaler)) ||
+        FAILED(scaler->Initialize(src.Get(), (std::max)(w * maxPx / big, 1u), (std::max)(h * maxPx / big, 1u), WICBitmapInterpolationModeFant)) ||
+        FAILED(gfx::Wic()->CreateBitmapFromSource(scaler.Get(), WICBitmapCacheOnLoad, &out)))
+        return nullptr;
+    return out;
+}
+
+ComPtr<IWICBitmap> SmallWall(const ComPtr<IWICBitmapSource>& wall) { // at most kGlassMaxPx, decoded for good
+    ComPtr<IWICBitmapSource> src = Within(wall, kGlassMaxPx);
+    ComPtr<IWICBitmap> out;
+    if (!src || FAILED(gfx::Wic()->CreateBitmapFromSource(src.Get(), WICBitmapCacheOnLoad, &out))) return nullptr;
+    return out;
 }
 
 }
@@ -265,6 +295,16 @@ LRESULT DeskPill::Handle(UINT msg, WPARAM wp, LPARAM lp) {
                     return 0;
                 }
         }
+        if (!editing && !leaving && was && drawnOnce) { // on the next event, once its call can be joined: straight into it
+            D2D1_POINT_2F m = ToLocal(drawnPose, input.mouse);
+            for (const Placed& it : placed)
+                if (it.kind == Model::kDNext && !it.idle && m.x >= it.x - 4 && m.x <= it.x + it.w + 4) {
+                    sys::cal::Next n = model.cals.NextUp(std::time(nullptr));
+                    if (!n.CanJoin()) break;
+                    sys::OpenUri(n.ev.link.c_str());
+                    return 0;
+                }
+        }
         if (!editing && !leaving && was && onOpen) onOpen();
         return 0;
     }
@@ -290,6 +330,10 @@ LRESULT DeskPill::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         if (wp == SPI_SETWORKAREA) {
             OnDisplayChange(screen);
             return 0;
+        }
+        if (wp == SPI_SETDESKWALLPAPER) {
+            wallSmall.Reset();
+            if (wallFor && !leaving) wallFor = 0, Poke(); // it wears the old one: read again. a backdrop fading out finishes with what it has
         }
         break;
     }
@@ -317,9 +361,14 @@ void DeskPill::Measure(HMONITOR on) {
         spec.shape[1] = {(float)model.deskLenApps, (float)model.deskGapApps, model.deskFloatApps != 0, (float)model.deskThickApps};
         spec.apps = model.deskApps != 0, spec.desk = model.deskPill != 0, spec.fill = model.deskFill, spec.fillApps = model.deskFillApps, spec.items = model.deskItems;
         spec.itemsOther = model.deskItemsApps, spec.split = model.deskSplit != 0, itemsCtx = 0;
+        spec.hideNext = model.deskNextHide != 0;
         spec.mid = model.deskMid, spec.midOther = model.deskSplit ? model.deskMidApps : model.deskMid;
         DropAppItems();
+        bool due = dirty;
+        SyncItems(); // back to the set that's showing: left on the desktop's, Watch saw a change over an app every time
+        dirty = due; // measured each second or two: not a reason to draw by itself
     }
+    relay = true; // the saved items may not be the ones laid out
     bool hadMonitor = oldMon.right > oldMon.left && oldMon.bottom > oldMon.top;
     bool changed = hadMonitor && ((oldScale > 0 && oldScale != scale) || !EqualRect(&oldMon, &monitor) || !EqualRect(&oldWork, &work));
     if (changed && wantUp && !editing) {
@@ -459,6 +508,7 @@ RECT DeskPill::Spot(HMONITOR on) {
 void DeskPill::FitWindow() {
     D2D1_RECT_F b = editing ? D2D1_RECT_F{0, 0, MW, MH} : shapeShift ? Reach(kPad) : Box(Goal(), kPad);
     if (editing) devWide = true; // whole-screen buffers: the driver keeps pools that size until the device goes
+    if (devWide && dev && dev->d2d) dev->d2d->SetMaximumTextureMemory(editing ? kEditTexMem : kTexMem); // only from the pill with the editor: the others share the device
     view = {std::floor(b.left * scale) / scale, std::floor(b.top * scale) / scale};
     int w = (int)std::ceil((b.right - view.x) * scale), h = (int)std::ceil((b.bottom - view.y) * scale);
     SetWindowPos(hwnd, HWND_TOPMOST, monitor.left + (int)std::lround(view.x * scale), monitor.top + (int)std::lround(view.y * scale), w, h, SWP_NOACTIVATE);
@@ -504,7 +554,7 @@ bool DeskPill::MakeDevice() {
     ComPtr<IDCompositionDesktopDevice> keep = dev->dcomp; // composition isn't tied to a d3d device: a renewed pill keeps its window's
     dev->Reset();
     dev->dcomp = keep;
-    UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_SINGLETHREADED;
+    UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_SINGLETHREADED | D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS; // fewer driver threads, as the panel's
     if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags, nullptr, 0, D3D11_SDK_VERSION, &dev->d3d, nullptr, nullptr)) &&
         FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, flags, nullptr, 0, D3D11_SDK_VERSION, &dev->d3d, nullptr, nullptr))) {
         dev->Reset();
@@ -518,6 +568,7 @@ bool DeskPill::MakeDevice() {
         dev->Reset();
         return false;
     }
+    dev->d2d->SetMaximumTextureMemory(Editing() ? kEditTexMem : kTexMem);
     dev->gen++;
     return true;
 }
@@ -602,14 +653,28 @@ void DeskPill::LoadWall(bool sharp) {
     wall.Reset();
     wallBlur.Reset();
     wallPos = DWPOS_FILL;
-    if (!WallInfo(monitor, path, wallPos, wallColor)) return; // a plain color: the backdrop and the glass use that
-    UINT px = sharp ? (UINT)(std::max)(monitor.right - monitor.left, monitor.bottom - monitor.top) : kGlassMaxPx;
-    ComPtr<IWICBitmapSource> src = gfx::DecodeFile(path.c_str(), px);
-    if (!src || FAILED(ctx->CreateBitmapFromWicBitmap(src.Get(), nullptr, &wall))) return;
-    D2D1_SIZE_U s = wall->GetPixelSize();
-    wallSize = {(float)s.width, (float)s.height};
-    wallBlur = gfx::BakeBlur(ctx.Get(), wall.Get(), kBlurSigma);
-    if (!sharp) wall.Reset(); // only its blur is needed from here on
+    if (!WallInfo(monitor, path, wallPos, wallColor)) { // a plain color: the backdrop and the glass use that
+        wallSmall.Reset();
+        return;
+    }
+    std::wstring key = FileKey(path);
+    bool stale = !wallSmall || key != wallKey;
+    if (sharp) {
+        UINT most = (UINT)(std::max)(monitor.right - monitor.left, monitor.bottom - monitor.top);
+        ComPtr<IWICBitmapSource> src = Within(gfx::DecodeFile(path.c_str(), most), most); // never more pixels than the screen has
+        if (!src || FAILED(ctx->CreateBitmapFromWicBitmap(src.Get(), nullptr, &wall))) return;
+        D2D1_SIZE_U s = wall->GetPixelSize();
+        wallSize = {(float)s.width, (float)s.height};
+        if (stale) wallSmall = SmallWall(src); // from these pixels: the file isn't read twice
+    } else if (stale) {
+        wallSmall = SmallWall(gfx::DecodeFile(path.c_str(), kGlassMaxPx));
+    }
+    if (stale) wallKey = std::move(key);
+    ComPtr<ID2D1Bitmap1> tiny; // only its blur is needed from here on
+    if (!wallSmall || FAILED(ctx->CreateBitmapFromWicBitmap(wallSmall.Get(), nullptr, &tiny))) return;
+    D2D1_SIZE_U s = tiny->GetPixelSize();
+    if (!sharp) wallSize = {(float)s.width, (float)s.height};
+    wallBlur = gfx::BakeBlur(ctx.Get(), tiny.Get(), kBlurSigma * (float)(std::max)(s.width, s.height) / kBlurSigmaPx);
 }
 
 D2D1_RECT_F DeskPill::WallRect() const { // in screen dips
@@ -678,16 +743,15 @@ bool DeskPill::StepBars(float dt, double now) {
 }
 
 void DeskPill::FitSong(std::vector<Placed>& all, size_t from, size_t to, float room, float gap, float thick) {
-    float sum = 0;
-    size_t song = to;
-    for (size_t i = from; i < to; ++i) {
-        sum += all[i].w + (i > from ? gap : 0);
-        if (Stretchy(all[i].kind) && !all[i].idle) song = i;
-    }
-    if (sum <= room || song == to) return;
-    Placed& p = all[song];
-    float others = sum - p.w;
-    p.w = (std::min)(p.w, (std::max)(room - others, kSongLeast * TypeScale(thick))); // it trims, ending in "..."
+    float over = -room, least = kSongLeast * TypeScale(thick);
+    for (size_t i = from; i < to; ++i) over += all[i].w + (i > from ? gap : 0);
+    for (bool event : {false, true}) // the song gives way first, then the next event
+        for (size_t i = to; i-- > from && over > 0;) {
+            Placed& p = all[i];
+            if (!Stretchy(p.kind) || p.idle || (p.kind == Model::kDNext) != event) continue;
+            float cut = (std::min)(over, (std::max)(p.w - least, 0.0f)); // it trims, ending in "..."
+            p.w -= cut, over -= cut;
+        }
 }
 
 int DeskPill::Anchor(const std::vector<int>& items) const { // the chosen item holds the middle; unchosen, the clock does, as it always has
@@ -803,6 +867,7 @@ float DeskPill::NeedLen(const std::vector<int>& items, float thick) {
         if (idle) text = Model::DeskItemName(kind);
         float w = ItemW(kind, text, ic, idle, thick);
         if (Stretchy(kind)) w = (std::min)(w, kSongLeast * TypeScale(thick)); // how long a song's title or a line is never decides how long the pill must be
+        if (kind == Model::kDNext) w = kSongLeast * TypeScale(thick); // it's away most of the day: its room is kept, or it'd find none when it comes
         if (kind == anchor) mid = w, past = true;
         else (past ? right : left) += w + gap;
     }
@@ -846,7 +911,8 @@ ComPtr<ID2D1Geometry> DeskPill::BuildBody(float len, float thick, float flat) co
 void DeskPill::DrawPill(const Theme& t, const Pose& p, float alpha) {
     Canvas& c = *canvas;
     D2D1_MATRIX_3X2_F local = Local(p);
-    if (std::fabs(p.len - bodyLen) > 0.01f || std::fabs(p.thick - bodyThick) > 0.01f || std::fabs(p.flat - bodyFlat) > 0.001f) {
+    bool kept = std::fabs(p.len - bodyLen) <= 0.01f && std::fabs(p.thick - bodyThick) <= 0.01f && std::fabs(p.flat - bodyFlat) <= 0.001f; // the same shape as last frame: its tessellation is worth keeping
+    if (!kept) {
         body = BuildBody(p.len, p.thick, p.flat);
         bodyLen = p.len, bodyThick = p.thick, bodyFlat = p.flat;
     }
@@ -863,16 +929,16 @@ void DeskPill::DrawPill(const Theme& t, const Pose& p, float alpha) {
     case kFillTheme: {
         Color b = t.bg;
         b.a *= model.BgOpacity() / 100.0f;
-        c.FillGeometry(body.Get(), b.Alpha(alpha));
-        c.StrokeGeo(body.Get(), t.hairTop.Alpha(alpha), 1);
+        c.FillGeometry(body.Get(), b.Alpha(alpha), kept);
+        c.StrokeGeo(body.Get(), t.hairTop.Alpha(alpha), 1, kept);
         break;
     }
     case kFillAccent:
-        c.FillGeometry(body.Get(), t.accent.Alpha(alpha));
+        c.FillGeometry(body.Get(), t.accent.Alpha(alpha), kept);
         break;
     case kFillGlass: { // only ever on the desktop, so what's behind it is the wallpaper: its blur, cut to the pill. nothing live to pay for
         if (!wallBlur) {
-            c.FillGeometry(body.Get(), wallColor.Alpha(alpha));
+            c.FillGeometry(body.Get(), wallColor.Alpha(alpha), kept);
         } else {
             ctx->SetTransform(D2D1::Matrix3x2F::Translation(-view.x, -view.y));
             ctx->PushLayer(D2D1::LayerParameters1(D2D1::InfiniteRect(), body.Get(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::Matrix3x2F::Rotation(p.angle) * D2D1::Matrix3x2F::Translation(p.ax, p.ay)), nullptr);
@@ -881,8 +947,8 @@ void DeskPill::DrawPill(const Theme& t, const Pose& p, float alpha) {
             ctx->SetTransform(local);
         }
         int tint = model.GlassTint();
-        c.FillGeometry(body.Get(), tint >= 0 ? Color::Rgb((uint32_t)tint).Alpha((theme::TintIsPale(tint) ? 0.36f : 0.42f) * alpha) : Color{0, 0, 0, 0.30f * alpha}); // the look's tint, as a panel wears it
-        c.StrokeGeo(body.Get(), Color{1, 1, 1, 0.26f * alpha}, 1.1f);
+        c.FillGeometry(body.Get(), tint >= 0 ? Color::Rgb((uint32_t)tint).Alpha((theme::TintIsPale(tint) ? 0.36f : 0.42f) * alpha) : Color{0, 0, 0, 0.30f * alpha}, kept); // the look's tint, as a panel wears it
+        c.StrokeGeo(body.Get(), Color{1, 1, 1, 0.26f * alpha}, 1.1f, kept);
         break;
     }
     default:
@@ -897,11 +963,20 @@ void DeskPill::DrawPill(const Theme& t, const Pose& p, float alpha) {
         for (const Placed& it : placed)
             if (it.kind == Model::kDScore && m.x >= it.x - 4 && m.x <= it.x + it.w + 4) {
                 model.StepScore(input.wheel > 0 ? -1 : 1);
+                relay = true;
                 input.wheel = 0;
                 break;
             }
     }
-    placed = LayOut(spec.items, p.len, p.thick);
+    static const std::wstring kNoSong;
+    const std::wstring& song = model.hasTrack ? model.track.title : kNoSong; // a new song shows on the bars' next frame, not at the next second
+    if (relay || editing || leaving || p.len != laidLen || p.thick != laidThick || song != laidSong) {
+        laid = LayOut(spec.items, p.len, p.thick);
+        laidLen = p.len, laidThick = p.thick, laidSong = song;
+        if (!editing && !leaving) sig = Shown(); // Watch compares with what's on it now, or a change there and back could be missed
+        relay = false;
+    }
+    placed = laid; // a copy: the glide below moves each x
     drawnPose = p, drawnOnce = true;
     float content = anim::Clamp01((alpha - 0.35f) / 0.65f);
     auto draw = [&](const Placed& it, float a, float dy) {
@@ -923,8 +998,8 @@ void DeskPill::DrawPill(const Theme& t, const Pose& p, float alpha) {
         float tx = x;
         if (it.icon) {
             float is = 15 * k;
-            if (it.kind == Model::kDRecord) { // a steady dot: red while recording, faint while paused or refused. still, so it costs no frames
-                bool on = model.clip && !model.clip->Paused();
+            if (it.kind == Model::kDRecord) { // a steady dot: red while recording, faint while paused, waiting or refused. still, so it costs no frames
+                bool on = model.clip.Now() == ClipKeeper::kRecording;
                 c.Dot({x + is / 2, y}, kRecDot * k, (on ? kRecRed : lit.Alpha(0.45f)).Alpha(a));
             } else {
                 c.Icon(it.icon, {x + is / 2, y}, is, lit.Alpha(a), true);
@@ -993,13 +1068,17 @@ void DeskPill::Second() {
     if (std::find(spec.items.begin(), spec.items.end(), (int)Model::kWWeather) != spec.items.end()) model.Prefetch(); // a no-op while the forecast is fresh
     if (std::find(spec.items.begin(), spec.items.end(), (int)Model::kDVolume) != spec.items.end()) model.ReadAudio();
     if (std::find(spec.items.begin(), spec.items.end(), (int)Model::kDBtBattery) != spec.items.end()) model.PollBtCharges(); // a minute apart, off the ui thread
-    static int inkTick = 0;
     constexpr int kInkEvery = 2; // seconds: a page scrolls, a slideshow moves on; a thin band is a cheap read
-    if (FillNow() == kFillClear && ++inkTick % kInkEvery == 0) SampleInk();
+    if (FillNow() == kFillClear && ++inkTick >= kInkEvery) inkTick = 0, SampleInk();
+    if (!dirty && Has(Model::kDBars) && model.vizOn && model.hasTrack && model.track.playing) { // a silence let the bars rest: is the sound back
+        float l = 0, r = 0;
+        model.Levels(l, r);
+        if (std::sqrt((l + r) / 2) > kBarsWake) dirty = true; // the bars alone: nothing to lay out again
+    }
     Watch();
 }
 
-void DeskPill::Watch() {
+std::wstring DeskPill::Shown() const {
     std::wstring now = std::to_wstring(model.hasTrack ? model.track.coverId : 0) + (model.hasTrack && model.track.playing ? L"p|" : L"|"); // a new song's art; the bars start and stop
     for (int kind : spec.items) {
         std::wstring text;
@@ -1008,6 +1087,11 @@ void DeskPill::Watch() {
         Text(kind, text, ic, idle); // as it's drawn, the sung line too
         now += text + L"|" + std::to_wstring(ic) + L"|";
     }
+    return now;
+}
+
+void DeskPill::Watch() {
+    std::wstring now = Shown();
     if (now != sig) sig = std::move(now), Poke();
     double wait = Has(Model::kDLyrics) ? model.LyricWait() : -1;
     if (wait >= 0 && wait < kLyricSoon) SetTimer(hwnd, kLyricTimer, (UINT)(wait * 1000) + kLyricLateMs, nullptr); // a new line lands between the seconds
@@ -1021,11 +1105,11 @@ void DeskPill::Frame(const Theme& shell) {
         appear = anim::Spring{};
         ShowWindow(hwnd, SW_HIDE);
         FreeDev();
-        gfx::GiveBack();
         KillTimer(hwnd, kTrimTimer);
         trimArmed = trimDue = false;
         dirty = false;
         lastFrame = 0;
+        if (onTidy) onTidy(); // the panel may be dropping in its place: the drawer knows if this is the moment
         return;
     }
     bool tidy = trimDue && !editing && !leaving, renewed = false; // resting a while: the tidy-up rides this frame
@@ -1038,6 +1122,7 @@ void DeskPill::Frame(const Theme& shell) {
     bool moving = (editing || leaving) && StepEdit(dt);
     if (leaving && intro <= 0.01f) { // before the frame opens, Leave can drop the buffers; then on to a real frame: the wait that brought us here is only paid back by a present
         Leave();
+        relay = true; // the editor's layout goes with it
         moving = true;
         if (!EnsureDev()) {
             dirty = false;
@@ -1128,7 +1213,7 @@ void DeskPill::Frame(const Theme& shell) {
     }
     if (tidy) {
         gfx::Settle(dev->d3d.Get());
-        gfx::GiveBack(); // idle pages and freed heap back to windows; what the bars touch comes right back
+        if (onTidy) onTidy(); // idle pages and freed heap back to windows; what the bars touch comes right back
     }
     bool resting = !arranging && !moving && !busy && drag == Drag::None && appear.target > 0;
     if (!resting) trimArmed = false; // something moved: tidied again once it settles

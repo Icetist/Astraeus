@@ -16,6 +16,7 @@
 #include <cstring>
 #include <deque>
 #include <mutex>
+#include <new>
 
 #pragma comment(lib, "mfplat.lib")
 #pragma comment(lib, "mfreadwrite.lib")
@@ -28,6 +29,8 @@ namespace {
 
 using Cx = std::complex<float>;
 constexpr float kPi = 3.14159265f;
+constexpr double kReserveMax = 3600, kReserveSlack = 0.5; // seconds: a longer length than this isn't believed; a track may run a little past the one it claims
+constexpr size_t kSpareShare = 8; // more room than an eighth of the sound left over is handed back
 constexpr int kFft = 1024, kHop = 256; // noise: 21 ms slices, three quarters overlapping
 constexpr float kQuietShare = 0.1f; // the quietest tenth of the slices is taken as the noise
 constexpr float kOverLow = 1.0f, kOverSpan = 1.2f; // noise taken out this far above its level: 1x gentle, 2.2x strong
@@ -51,6 +54,18 @@ constexpr double kFadeSec = 0.004, kSongIn = 0.15, kSongOut = 2.0; // joins, the
 void StartMf() {
     static std::once_flag once;
     std::call_once(once, [] { MFStartup(MF_VERSION, MFSTARTUP_LITE); });
+}
+
+void ReserveFor(IMFSourceReader* r, std::vector<float>& raw, UINT32 rate, UINT32 ch) { // room for the whole track at once: growing into it would hold two copies at every step
+    PROPVARIANT v{};
+    if (FAILED(r->GetPresentationAttribute((DWORD)MF_SOURCE_READER_MEDIASOURCE, MF_PD_DURATION, &v)) || v.vt != VT_UI8) return;
+    double secs = (double)v.uhVal.QuadPart / 1e7; // 100 ns units
+    if (secs <= 0 || secs > kReserveMax) return;
+    try {
+        raw.reserve((size_t)((secs + kReserveSlack) * rate) * ch);
+    } catch (const std::bad_alloc&) {
+        raw.clear(); // the length may be wrong: it grows to what's really there instead
+    }
 }
 
 void Fft(Cx* a, int n, bool inverse) { // in place, radix 2
@@ -119,6 +134,7 @@ bool Decode(const std::wstring& path, Pcm& out, std::wstring& why) {
     UINT32 rate = MFGetAttributeUINT32(got.Get(), MF_MT_AUDIO_SAMPLES_PER_SECOND, kRate), ch = MFGetAttributeUINT32(got.Get(), MF_MT_AUDIO_NUM_CHANNELS, kCh);
     if (!rate || !ch) return why = L"Its sound can't be read", false;
     std::vector<float> raw;
+    ReserveFor(r.Get(), raw, rate, ch);
     for (;;) {
         DWORD flags = 0;
         ComPtr<IMFSample> s;
@@ -136,6 +152,12 @@ bool Decode(const std::wstring& path, Pcm& out, std::wstring& why) {
     }
     size_t frames = raw.size() / ch;
     if (!frames) return why = L"It has no sound", false;
+    if (rate == (UINT32)kRate && ch == (UINT32)kCh) { // already as it's wanted: handed over, not copied
+        raw.resize(frames * kCh);
+        if (raw.capacity() - raw.size() > raw.size() / kSpareShare) raw.shrink_to_fit();
+        out = std::move(raw);
+        return true;
+    }
     double step = (double)rate / kRate; // source frames per output frame
     size_t outFrames = (size_t)(frames / step);
     out.resize(outFrames * kCh);
@@ -220,19 +242,25 @@ float Loudness(const Pcm& p) {
     size_t frames = p.size() / kCh;
     constexpr size_t kBlock = kRate * 4 / 10, kStep = kRate / 10; // 400 ms blocks, 100 ms apart
     if (frames < kBlock) return -70;
-    std::vector<double> sq(frames, 0);
-    for (int c = 0; c < kCh; ++c) { // k-weighting: a high shelf for the head, a high pass for the low end (bs.1770 at 48 khz)
-        Biquad shelf{1.53512485958697, -2.69169618940638, 1.19839281085285, -1.69065929318241, 0.73248077421585};
-        Biquad pass{1.0, -2.0, 1.0, -1.99004745483398, 0.99007225036621};
-        for (size_t i = 0; i < frames; ++i) {
-            double y = pass.Run(shelf.Run(p[i * kCh + c]));
-            sq[i] += y * y;
+    constexpr size_t kPer = kBlock / kStep; // steps to a block
+    const Biquad head{1.53512485958697, -2.69169618940638, 1.19839281085285, -1.69065929318241, 0.73248077421585}; // k-weighting: a high shelf for the head
+    const Biquad low{1.0, -2.0, 1.0, -1.99004745483398, 0.99007225036621}; // and a high pass for the low end (bs.1770 at 48 khz)
+    Biquad shelf[kCh] = {head, head}, pass[kCh] = {low, low};
+    std::vector<double> steps(frames / kStep, 0); // the weighted power of each 100 ms: all the blocks need, so nothing the length of the sound is kept
+    for (size_t s = 0; s < steps.size(); ++s) {
+        for (size_t i = s * kStep; i < (s + 1) * kStep; ++i) {
+            for (int c = 0; c < kCh; ++c) {
+                double y = pass[c].Run(shelf[c].Run(p[i * kCh + c]));
+                steps[s] += y * y;
+            }
         }
     }
-    std::vector<double> sums(frames + 1, 0);
-    for (size_t i = 0; i < frames; ++i) sums[i + 1] = sums[i] + sq[i];
     std::vector<double> blocks;
-    for (size_t a = 0; a + kBlock <= frames; a += kStep) blocks.push_back((sums[a + kBlock] - sums[a]) / kBlock);
+    for (size_t s = 0; s + kPer <= steps.size(); ++s) {
+        double power = 0;
+        for (size_t k = 0; k < kPer; ++k) power += steps[s + k];
+        blocks.push_back(power / kBlock);
+    }
     auto lufs = [](double power) { return -0.691 + 10 * std::log10((std::max)(power, 1e-12)); };
     double sum = 0;
     size_t n = 0;
@@ -416,7 +444,7 @@ std::vector<double> Beats(const Pcm& p) {
 Pcm Mix(const clipedit::Edit& e, const Pcm* game, const Pcm* music) {
     size_t frames = (size_t)std::ceil(clipedit::OutLength(e) * kRate);
     Pcm out(frames * kCh, 0);
-    if (game && !game->empty()) {
+    if (game && !game->empty() && e.game > 0) { // turned all the way down, as a timelapse has it: nothing of it is heard, so none of it is stretched
         size_t have = game->size() / kCh, fade = (size_t)(kFadeSec * kRate);
         double outSec = 0;
         for (const clipedit::Piece& pc : e.pieces) {

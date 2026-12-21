@@ -46,6 +46,7 @@ struct Edit {
     std::wstring song, songName; // music under it: the file, and what it's shown as
     double songAt = 0; // out seconds where the music starts
     std::vector<Voice> voices;
+    bool exact = false; // the trim starts on its own picture, made again, not on the keyframe before it as a copy does
     bool operator==(const Edit& o) const;
 };
 
@@ -60,6 +61,8 @@ double ToSrc(const Edit& e, double out, float* speed = nullptr);
 bool Kept(const Edit& e, double src); // inside the trim and not removed
 double NextKept(const Edit& e, double src); // the first kept moment at or after src; to when there's none
 float Aspect(int shape, float srcAspect); // width over height of the finished picture
+constexpr int kPostSide = 1080; // a tall or square clip's short side, as the sites show it: 1080 x 1920 or 1080 x 1080. 0: as many pixels as the recording has there
+constexpr double kPostGrow = 2; // but never made bigger than this: there's nothing more to see
 void OutSize(int shape, int w, int h, int& ow, int& oh); // even sizes for the encoder
 constexpr float kMinZoom = 0.25f, kMaxZoom = 4;
 void Place(const Edit& e, double src, int w, int h, int ow, int oh, float m[6]); // where each pixel of the finished frame comes from in the picture: sx = m0 u + m1 v + m2, sy = m3 u + m4 v + m5
@@ -72,6 +75,7 @@ int SpotNear(const Edit& e, double src); // -1: none close
 bool Cropping(const Edit& e); // tall or square, filled: part of the picture is left out
 bool Boxed(const Edit& e); // tall or square, fitted: black bars
 bool Reworked(const Edit& e); // more than a trim: the clip has to be made again, not copied
+bool Retimed(const Edit& e); // a part left out, sped up or slowed: the pictures no longer follow one another as they were recorded
 bool SoundWork(const Edit& e); // the sound differs from the clip's own: it's mixed, and heard from the mix
 bool Trimmed(const Edit& e, double len);
 

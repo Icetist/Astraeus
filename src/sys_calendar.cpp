@@ -31,6 +31,8 @@ constexpr int kMaxRepeats = 4000; // a rule with no end stops here even if the w
 constexpr int kStoreTries = 10; // the other app may be reading the store just as this one replaces it
 constexpr DWORD kStoreWaitMs = 30;
 constexpr wchar_t kEntropy[] = L"Astraeus calendars";
+constexpr int64_t kNoLengthSec = 15 * 60; // an event that ends as it starts is taken to last this long
+std::atomic<uint64_t> epoch{1};
 
 // ---- days and dates, in plain civil arithmetic ----
 int64_t DaysFromCivil(int y, int m, int d) { // days since 1970-01-01
@@ -187,7 +189,7 @@ std::wstring Meeting(const std::wstring& text) { // the first link in it that jo
     for (size_t at = text.find(L"https://"); at != std::wstring::npos; at = text.find(L"https://", at + 8)) {
         size_t end = text.find_first_of(L" \t\r\n\"'<>()[]{}|\\", at);
         std::wstring url = text.substr(at, end == std::wstring::npos ? std::wstring::npos : end - at);
-        size_t hostEnd = url.find(L'/', 8);
+        size_t hostEnd = url.find_first_of(L"/?#", 8); // a query or a fragment ends it too: "evil.com#.zoom.us" is evil.com
         std::wstring host = url.substr(8, hostEnd == std::wstring::npos ? std::wstring::npos : hostEnd - 8);
         for (wchar_t& c : host) c = (wchar_t)towlower(c);
         for (const wchar_t* h : kHosts) {
@@ -539,7 +541,7 @@ void Calendars::Sync(HWND notify, UINT msg, int maxAge) {
     {
         std::lock_guard g(impl->lock);
         if (impl->busy > 0 && maxAge == 0) impl->again = true, impl->againTo = notify, impl->againMsg = msg; // the running fetch may predate a new link
-        if (now - impl->syncedAt < maxAge || impl->busy > 0) return;
+        if ((now >= impl->syncedAt && now - impl->syncedAt < maxAge) || impl->busy > 0) return; // synced in the future: the clock was set back
         impl->syncedAt = now;
         ++impl->busy;
     }
@@ -564,7 +566,13 @@ void Calendars::Sync(HWND notify, UINT msg, int maxAge) {
         std::vector<Event> events;
         int64_t from = now - kPastDays * kDay, to = now + kAheadDays * kDay;
         for (const auto& r : raws) Expand(r, overridden, z, from, to, events);
-        std::sort(events.begin(), events.end(), [](const Event& a, const Event& b) { return a.start < b.start; });
+        std::sort(events.begin(), events.end(), [](const Event& a, const Event& b) {
+            if (a.start != b.start) return a.start < b.start;
+            if (a.end != b.end) return a.end < b.end;
+            if (int by = a.title.compare(b.title); by != 0) return by < 0;
+            return a.link.size() > b.link.size(); // the copy with the call comes first, and stays
+        });
+        events.erase(std::unique(events.begin(), events.end(), [](const Event& a, const Event& b) { return a.start == b.start && a.end == b.end && a.allDay == b.allDay && a.title == b.title; }), events.end()); // one meeting in two of their calendars is still one
         std::unordered_set<int64_t> days;
         for (const auto& e : events) {
             int64_t d0 = z.LocalDay(e.start), d1 = z.LocalDay((std::max)(e.start, e.end - 1));
@@ -582,6 +590,7 @@ void Calendars::Sync(HWND notify, UINT msg, int maxAge) {
             moreTo = s->againTo, moreMsg = s->againMsg;
             --s->busy;
         }
+        ++epoch;
         if (notify && msg) PostMessageW(notify, msg, 0, 0);
         if (more && moreTo && moreMsg) PostMessageW(moreTo, moreMsg, 1, 0); // wParam 1: the owner syncs again, now that this one is done
     }).detach();
@@ -590,7 +599,20 @@ void Calendars::Sync(HWND notify, UINT msg, int maxAge) {
 namespace {
 std::mutex mineLock; // your own events: read once from their file, written as one is added
 std::vector<Event> mine;
+std::unordered_set<int64_t> mineDays; // local days with one of them on: a month's grid asks for every day it shows
 bool mineRead = false;
+
+void MarkMine() { // the caller holds mineLock
+    mineDays.clear();
+    if (!mine.empty()) {
+        Zones z;
+        for (const Event& e : mine) {
+            int64_t d0 = z.LocalDay(e.start), d1 = z.LocalDay((std::max)(e.start, e.end - 1));
+            for (int64_t d = d0; d <= d1 && d - d0 < 60; ++d) mineDays.insert(d);
+        }
+    }
+    ++epoch;
+}
 
 std::wstring MinePath() {
     PWSTR base = nullptr;
@@ -636,6 +658,7 @@ void ReadMine() { // the caller holds mineLock; "start\tend\ttitle\twhere" a lin
         }
         a = e + 1;
     }
+    MarkMine();
 }
 
 std::vector<Event> MineIn(int64_t s, int64_t e) {
@@ -666,6 +689,7 @@ bool AddMine(const Event& ev) {
     for (const Event& o : mine)
         if (o.start == ev.start && o.title == ev.title) return true; // already in
     mine.push_back(ev);
+    MarkMine();
     return SaveMine();
 }
 
@@ -681,7 +705,32 @@ bool RemoveMine(int64_t start, const std::wstring& title) {
     auto gone = std::remove_if(mine.begin(), mine.end(), [&](const Event& o) { return o.start == start && o.title == title; });
     if (gone == mine.end()) return true; // not there: nothing to write
     mine.erase(gone, mine.end());
+    MarkMine();
     return SaveMine();
+}
+
+uint64_t Epoch() { return epoch; }
+
+int64_t EndOf(const Event& e) { return e.end > e.start ? e.end : e.start + kNoLengthSec; }
+
+std::wstring TimeText(int64_t unix) {
+    ULARGE_INTEGER u;
+    u.QuadPart = (ULONGLONG)(unix + 11644473600LL) * 10000000ULL; // unix seconds to filetime
+    FILETIME ft{u.LowPart, u.HighPart};
+    SYSTEMTIME utc{}, loc{};
+    FileTimeToSystemTime(&ft, &utc);
+    SystemTimeToTzSpecificLocalTimeEx(nullptr, &utc, &loc);
+    wchar_t buf[32] = {};
+    GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, TIME_NOSECONDS, &loc, nullptr, buf, 32);
+    return buf;
+}
+
+std::wstring Countdown(const Next& n, int64_t now) {
+    if (!n.any) return {};
+    if (n.on) return L"Now";
+    int64_t mins = (n.ev.start - now + 59) / 60;
+    if (mins < 60) return L"In " + std::to_wstring(mins) + L" min";
+    return L"In " + std::to_wstring(mins / 60) + L" h" + (mins % 60 ? L" " + std::to_wstring(mins % 60) + L" min" : L"");
 }
 
 std::vector<Event> Calendars::Day(int y, int m, int d) const {
@@ -706,10 +755,9 @@ std::vector<Event> Calendars::Upcoming(int64_t from, int64_t to) const {
     std::vector<Event> out;
     {
         std::lock_guard g(impl->lock);
-        for (const auto& ev : impl->events) {
-            if (ev.start >= to) break;
-            if (!ev.allDay && ev.start >= from) out.push_back(ev);
-        }
+        auto at = std::lower_bound(impl->events.begin(), impl->events.end(), from, [](const Event& e, int64_t t) { return e.start < t; }); // asked every second while a pill counts down: straight to the first
+        for (; at != impl->events.end() && at->start < to; ++at)
+            if (!at->allDay) out.push_back(*at);
     }
     for (Event& ev : MineIn(from, to))
         if (!ev.allDay && ev.start >= from) out.push_back(std::move(ev));
@@ -718,14 +766,51 @@ std::vector<Event> Calendars::Upcoming(int64_t from, int64_t to) const {
 }
 
 bool Calendars::HasEvents(int y, int m, int d) const {
+    int64_t day = DaysFromCivil(y, m, d);
     {
         std::lock_guard g(impl->lock);
-        if (impl->days.count(DaysFromCivil(y, m, d)) != 0) return true;
+        if (impl->days.count(day) != 0) return true;
     }
-    Zones z;
-    int ny, nm, nd;
-    CivilFromDays(DaysFromCivil(y, m, d) + 1, ny, nm, nd);
-    return !MineIn(z.ToUnix(L"", y, m, d, 0, 0, 0), z.ToUnix(L"", ny, nm, nd, 0, 0, 0)).empty(); // a game added for that day
+    std::lock_guard g(mineLock);
+    ReadMine();
+    return mineDays.count(day) != 0; // a game added for that day
+}
+
+Next Calendars::NextUp(int64_t now) const {
+    Next n;
+    n.turns = INT64_MAX;
+    std::vector<Event> around = Upcoming(now - kDay, now + kDay); // a day back: a long one may still be on
+    const Event* pick = nullptr;
+    for (const Event& e : around) { // soonest first
+        if (EndOf(e) <= now) continue;
+        if (e.start - kJoinLead > now) { // not its turn yet: it's shown if nothing is on, and takes over when its time comes
+            if (!pick) pick = &e;
+            n.turns = e.start - kJoinLead;
+            break;
+        }
+        if (pick && pick->start > now && e.start > pick->start) break; // two about to start: the sooner one first, the later takes over as it begins
+        if (!pick || e.start > pick->start || (pick->link.empty() && !e.link.empty())) pick = &e; // the latest to start; of two at once, the one with a call
+    }
+    if (!pick) {
+        n.turns = now + 60; // one may come within the day at any minute
+        return n;
+    }
+    n.any = true;
+    n.ev = *pick;
+    n.on = pick->start <= now;
+    n.open = pick->start - kJoinLead <= now;
+    n.turns = (std::min)(n.turns, n.on ? EndOf(*pick) : pick->start - 60 * ((pick->start - now + 59) / 60 - 1)); // its end, or the countdown's next minute
+    return n;
+}
+
+bool Calendars::Call(int64_t now, Event& out) const {
+    bool found = false;
+    for (Event& e : Upcoming(now - kDay, now + kJoinLead + 1)) {
+        if (e.link.empty() || EndOf(e) <= now) continue;
+        if (found && out.start > now && e.start > out.start) break; // two about to start: the sooner one
+        out = std::move(e), found = true; // else the latest to start is the one they're going to
+    }
+    return found;
 }
 
 bool Calendars::LooksLikeCalendar(const std::wstring& text, std::wstring* url) {

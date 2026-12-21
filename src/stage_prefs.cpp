@@ -95,10 +95,17 @@ StagePrefs& StagePrefs::Get() {
         if (a & 0xFF) s.keySplit = a; // a value without a key in it is stale or hand-edited: the default
         if (b & 0xFF) s.keySwap = b;
         if (UINT w = (UINT)sys::ReadNum(L"StageWordsKey", 'L') & kKeyMask; w & 0xFF) s.keyWords = w;
+        s.second = (std::clamp)(sys::ReadNum(L"LyricSecond", kSecondAuto), (int)kSecondAuto, (int)kSecondMeant);
+        s.secondTold = sys::ReadNum(L"LyricSecondTold", 0) != 0;
         LoadShape(s);
         return s;
     }();
     return p;
+}
+
+int StagePrefs::SecondFor(bool said, bool meant, bool foreign) const {
+    int want = second != kSecondAuto ? second : foreign ? (int)kSecondSaid : (int)kSecondOff;
+    return (want == kSecondSaid && said) || (want == kSecondMeant && meant) ? want : (int)kSecondOff;
 }
 
 void StagePrefs::Flip(int& field, const wchar_t* key) {

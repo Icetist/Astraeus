@@ -62,6 +62,19 @@ enum class Act { kNone, kPanel, kPlay, kNext, kPrev, kTray, kCalendar }; // cale
 
 // size: 0 small, 1 medium, 2 large; the rectangle's shape decides how much it says
 void Draw(Canvas& c, const Theme& t, int kind, int size, const D2D1_RECT_F& r, const Host& h);
+struct Plan { // the day as the calendar widgets show it; the host sets it whenever it changes
+    bool linked = false; // a calendar is connected, or something is on anyway
+    std::wstring title, when, span; // what's next, "In 12 min", "15:00 - 15:30"; no title: nothing coming
+    std::wstring link; // the call to join right now, else empty
+    struct Row {
+        std::wstring time, title; // a to-do has no time
+        bool over = false, call = false, todo = false;
+    };
+    std::vector<Row> rows; // today's, in order
+    long long turns = 0; // unix seconds: when any of it next changes
+};
+void SetPlan(Plan p);
+bool JoinPlan(); // opens the call there is right now; false: none
 void Sampling(bool on); // while on, feeds draw made-up numbers: a preview of what a widget looks like before it's connected
 Act Click(int kind, bool right, const Host& h); // a click on its face
 bool Wheel(int kind, float notches); // the wheel over its face: true when it scrolled something of its own (the scores' games)

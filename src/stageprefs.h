@@ -10,6 +10,11 @@ struct StagePrefs {
     int swap = 0; // which of the two shows what: 0 the song on the screen it opened on
     UINT keySplit = 'S', keySwap = 'W', keyWords = 'L'; // free in fullscreen: esc, f, f11, space, the arrows and [ ] are taken; words: the lyrics alone
     static constexpr int kKeys = 3;
+    enum { kSecondAuto = -1, kSecondOff, kSecondSaid, kSecondMeant }; // a small line under each lyric: how it's said, or what it means
+    int second = kSecondAuto; // auto until it's been picked: the pronunciation, only for lyrics in a script this pc's languages don't use
+    int SecondFor(bool said, bool meant, bool foreign) const; // which of them a song shows, by what its lyrics have
+    bool secondTold = false; // auto said once that it's there, with a way back
+    double secondNoteAt = -100; // when that was, the player's clock
     int capture = 0; // settings is waiting for a key: 1 the split's, 2 the swap's, 3 the words'; never saved
     UINT& Key(int which) { return which == 1 ? keySplit : which == 2 ? keySwap : keyWords; } // 1 .. kKeys
     UINT KeyOf(int which) const { return which == 1 ? keySplit : which == 2 ? keySwap : keyWords; }

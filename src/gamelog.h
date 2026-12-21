@@ -23,18 +23,22 @@ public:
         int today = 0, week = 0, all = 0, sessions = 0; // seconds played
         int64_t last = 0;
     };
-    enum Event { kNone, kStarted, kEnded };
+    enum Event { kNone, kStarted, kEnded, kAsk }; // kAsk: a program in no list has filled its screen a while: its pill asks whether to record it
     static std::wstring Span(int secs); // "1 h 12 min", "8 min", "40 s"
 
     GameLog() = default;
+    ~GameLog();
     GameLog(const GameLog&) = delete;
     GameLog& operator=(const GameLog&) = delete;
 
     void Start(HWND notify, UINT libraryMsg); // reads the history; the library is looked for a little later
     void Rescan(); // the launchers' records read again, off the ui thread; the message says when it's in
     void OnLibrary(); // ui thread: the new list taken in
-    int Tick(bool detect); // once a second on the ui thread: kStarted or kEnded on the second it happens
+    int Tick(bool detect, bool ask = false); // once a second on the ui thread: kStarted or kEnded on the second it happens; ask: kAsk may come too
     void EndNow(); // detection was switched off: a session going on ends here
+    void NotAGame(const std::wstring& id); // told from its pill it isn't one: its session ends unkept and it's hidden from now on
+    const std::wstring& AskExe() const { return askExe; } // the program kAsk was about, and what its window was called
+    const std::wstring& AskName() const { return askName; }
 
     bool Playing() const { return playing; }
     HWND Window() const { return nowWin; } // the game's window now: the recorder follows it
@@ -76,6 +80,11 @@ private:
     void Begin(const Game& g, const std::wstring& exe, HWND w);
     void End();
     bool Alive();
+    void Leave(); // the session's over, kept or not
+    void Hold(HWND w); // the game's window and its process held: whether it's still there is asked of windows without a walk
+    void Release();
+    bool Ask(HWND fg, bool ask); // a program in no list that fills its screen: asked about once ever
+    void SaveAsked() const;
     void Compose(); // the library: the scan, plus what's marked by hand, less what's hidden
     void LoadHistory();
     void Append(const Session& s);
@@ -105,6 +114,8 @@ private:
     UINT msg = 0;
     struct Shared;
     std::shared_ptr<Shared> shared; // the scan's result, handed over from the worker
+    static void Watch(std::shared_ptr<Shared> s, HWND to, UINT m); // the launchers' folders and windows' list watched for a new game, on a thread of its own
+    static void Deliver(Shared& s, std::vector<Game> found, HWND to, UINT m); // a scan's result handed to the ui thread
     std::vector<Game> scanned, lib;
     std::vector<std::wstring> marked; // lowercase program paths
     std::unordered_set<std::wstring> ignored; // game ids
@@ -118,4 +129,12 @@ private:
     std::wstring fgId; // the game in front, empty: none
     int sinceStart = 0, gone = 0, scanAt = 0;
     int otherFor = 0; // seconds another game has been in front while this one runs
+    bool watching = false; // the watch thread is up
+    HANDLE heldProc = nullptr; // the game's process, for SYNCHRONIZE only
+    HWND heldWin = nullptr; // the window it was held by
+    bool holdSaid = false; // a process that wouldn't open is told once
+    std::wstring fgExe; // the program in front when it's no game
+    int fullFor = 0; // seconds it has filled its screen
+    std::vector<std::wstring> asked; // programs asked about once, lowercase paths
+    std::wstring askExe, askName;
 };

@@ -26,6 +26,8 @@ constexpr float kBtn = 24; // a card's hover buttons
 constexpr double kCopiedSec = 1.4; // the tick that says it's on the clipboard
 constexpr double kAgeEvery = 1.0; // seconds between auto-delete looks while the page shows
 constexpr float kGhostW = 150, kGhostH = 40; // a carried card under the mouse
+constexpr float kToastH = 30, kUndoW = 58; // the word at the bottom, and the button on it
+constexpr float kPreviewLift = 44, kNoteLift = 56; // it stays off an open card's buttons and the note being typed
 constexpr float kOutSlack = 8; // past the page this far while carrying: the drag leaves the panel
 const wchar_t* const kFilters[] = {L"All", L"Text", L"Links", L"Images", L"Files", L"Colors", L"Code"};
 constexpr int kFilterN = (int)(sizeof(kFilters) / sizeof(kFilters[0]));
@@ -131,6 +133,14 @@ bool Slot(PageCtx& p, const D2D1_RECT_F& r, const D2D1_RECT_F& view, const sys::
     float press = ui.Smooth(id + 2, h.down && !v.carried ? 1.0f : 0, 26);
     D2D1_RECT_F body = Inset(r, 1.5f * press, 1.5f * press);
     Card(p, body, it, hover, aimed);
+    if (it.textCut) { // said on the card: this isn't all that was copied
+        constexpr float kW = 124, kH = 18, kUp = 28;
+        D2D1_RECT_F chip = Rect(body.left + 8, body.bottom - kUp - kH, (std::min)(kW, Width(body) - 16), kH);
+        Color back = t.accent;
+        back.a = 1;
+        c.Fill(chip, kH / 2, back);
+        c.Text(L"Only the first 16 MB", chip, Weight::Medium, 10, t.onAccent, Align::Center);
+    }
     if (v.carry == it.id) c.Fill(body, kRadius, t.card.Alpha(0.6f)); // its place, while it's carried
     if (v.copiedId == it.id && ui.Now() - v.copiedAt < kCopiedSec) { // a tick while it's fresh on the clipboard
         D2D1_POINT_2F o = {(r.left + r.right) / 2, (r.top + r.bottom) / 2};
@@ -233,9 +243,15 @@ bool RecycleCard(Model& m, uint64_t id) { // a card's own files to the recycle b
     const sys::ShelfItem* it = m.shelf.Find(id);
     if (!it) return false;
     std::wstring list;
-    for (const auto& f : it->files)
-        if (!f.owned && !f.path.empty()) list += f.path + L'\0'; // the shelf's own copies of pasted images aren't the user's files: they just go with the card
-    m.shelf.Remove(id);
+    std::vector<size_t> binned;
+    for (size_t i = 0; i < it->files.size(); ++i) {
+        const sys::ShelfFile& f = it->files[i];
+        if (f.owned || f.path.empty() || sys::Shelf::Own(f.path)) continue; // the shelf's own copies aren't the user's files: they just go with the card
+        list += f.path + L'\0';
+        binned.push_back(i);
+    }
+    if (!binned.empty()) m.shelf.DropFiles(id, binned, false); // undone in the bin, not here
+    m.shelf.Remove(id); // what only the shelf had can still come back
     if (list.empty()) return false;
     std::thread([list = list + L'\0'] { // windows' own engine: its prompts, undo from the bin, never gone for good
         HRESULT co = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
@@ -299,9 +315,9 @@ JobHits JobPress(PageCtx& p, bool take) {
     return h;
 }
 
-float JobPill(PageCtx& p, const JobHits& h) { // a copy, move, zip or convert under way: how far, and a way to stop it. returns its height
+void JobPill(PageCtx& p, const JobHits& h) { // a copy, move, zip or convert under way: how far, and a way to stop it
     Model& m = p.m;
-    if (!h.on) return 0;
+    if (!h.on) return;
     sys::FileJob::State s = m.fileJob.Now();
     Ui& ui = p.ui;
     Canvas& c = ui.C();
@@ -328,30 +344,75 @@ float JobPill(PageCtx& p, const JobHits& h) { // a copy, move, zip or convert un
     c.Icon(glyph::Close, o, 14, t.textDim.Mix(sheet::kDanger, hv));
     if (h.x.clicked) m.fileJob.Cancel(); // what's done stays; a half-written file goes
     if (shown < k - 0.002f) ui.KeepAlive(); // the bar catches up between the worker's notices
-    return kJobH + 8;
 }
 
-void ToastPill(PageCtx& p, float lift) {
+struct ToastHits { // the word at the bottom, and undo on it while something can come back; pressed before the cards under it
+    float a = 0;
+    bool undo = false;
+    D2D1_RECT_F r{}, btn{};
+    Ui::Hit h;
+};
+std::wstring toastText; // kept while it fades
+bool toastUndo = false;
+uint64_t toastStep = 0; // the removal it last spoke of
+
+ToastHits ToastPress(PageCtx& p, float lift, bool take) {
     View& v = V();
     Ui& ui = p.ui;
-    double age = ui.Now() - v.toastAt;
-    if (age > kToastSec || v.toast.empty()) return;
-    Canvas& c = ui.C();
+    ToastHits th;
+    size_t n = p.m.shelf.Undoable();
+    uint64_t step = p.m.shelf.UndoStep();
+    if (step > toastStep) v.toast.clear(); // something was just removed: that's the news, not what came before
+    toastStep = step;
+    bool fresh = !v.toast.empty() && ui.Now() - v.toastAt <= kToastSec;
+    if (fresh || n) {
+        toastText = fresh ? v.toast : n == 1 ? std::wstring(L"Removed") : L"Removed " + std::to_wstring(n);
+        toastUndo = n > 0;
+    }
+    if (fresh) ui.KeepAlive(); // till its time is up; with only undo showing nothing is drawn, the shelf's timer ends it
+    th.a = ui.SmoothFrom(Ui::Id("sh.toast"), fresh || n ? 1.0f : 0, 0, 14);
+    if (th.a <= 0.01f || toastText.empty()) {
+        th.a = 0;
+        return th;
+    }
+    constexpr float kToastSlack = 8, kBtnIn = 4; // a box exactly the measured width trims its end
+    float undoW = toastUndo ? kUndoW + kBtnIn : 0;
+    float w = (std::min)(ui.C().Measure(toastText, Weight::Medium, 12) + 40 + kToastSlack + undoW, Width(p.area)); // a long reason is cut, not spilled
+    th.r = Rect((p.area.left + p.area.right - w) / 2, p.area.bottom - kToastH - 10 - lift, w, kToastH);
+    th.btn = {th.r.right - undoW, th.r.top + kBtnIn, th.r.right - kBtnIn, th.r.bottom - kBtnIn};
+    th.undo = toastUndo;
+    if (!take || !n) return th;
+    th.h = ui.Button(Ui::Id("sh.undo"), th.btn);
+    ui.Name(L"Undo");
+    return th;
+}
+
+void ToastPill(PageCtx& p, const ToastHits& th) {
+    if (th.a <= 0) return;
+    Canvas& c = p.ui.C();
     const Theme& t = p.shell;
-    float a = anim::Clamp01((float)(kToastSec - age) / 0.3f) * anim::Clamp01((float)age / 0.12f); // in quickly, out softly
-    constexpr float kToastSlack = 8; // a box exactly the measured width trims its end
-    float w = (std::min)(c.Measure(v.toast, Weight::Medium, 12) + 40 + kToastSlack, Width(p.area)); // a long reason is cut, not spilled
-    D2D1_RECT_F r = Rect((p.area.left + p.area.right - w) / 2, p.area.bottom - 40 - lift, w, 30);
-    c.Fill(r, 15, t.accent.Alpha(a));
-    c.Icon(glyph::Check, {r.left + 18, (r.top + r.bottom) / 2}, 15, t.onAccent.Alpha(a), true);
-    c.Text(v.toast, {r.left + 30, r.top, r.right - 10, r.bottom}, Weight::Medium, 12, t.onAccent.Alpha(a));
-    ui.Wake();
+    const D2D1_RECT_F& r = th.r;
+    c.Fill(r, kToastH / 2, t.accent.Alpha(th.a));
+    c.Icon(glyph::Check, {r.left + 18, (r.top + r.bottom) / 2}, 15, t.onAccent.Alpha(th.a), true);
+    c.Text(toastText, {r.left + 30, r.top, th.undo ? th.btn.left - 4 : r.right - 10, r.bottom}, Weight::Medium, 12, t.onAccent.Alpha(th.a));
+    if (!th.undo) return;
+    float hover = p.ui.Smooth(Ui::Id("sh.undo.h"), th.h.hover ? 1.0f : 0, 16);
+    c.Fill(th.btn, Height(th.btn) / 2, t.onAccent.Alpha((0.14f + 0.14f * hover) * th.a));
+    c.Text(L"Undo", th.btn, Weight::Medium, 12, t.onAccent.Alpha(th.a), Align::Center);
+}
+
+bool Reach(PageCtx& p) { // ctrl+z is meant for the shelf: the mouse is on the page, or the keyboard in this app
+    if (p.ui.Blocked() || p.m.shelfField == Model::kShelfNote) return false;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(GetForegroundWindow(), &pid);
+    return pid == GetCurrentProcessId() || Inside(p.area, p.ui.In().mouse);
 }
 
 }
 
 namespace {
 std::wstring toastAsk; // from outside the frame: shown on the next one
+bool shut = false; // the panel went up since the last frame
 }
 
 void ShelfToast(const wchar_t* text) { toastAsk = text; }
@@ -361,6 +422,7 @@ void ShelfClosed() {
     v.preview = v.menu = v.carry = 0;
     v.clearMenu = v.convMenu = false;
     v.carrySlot = -1;
+    shut = true;
 }
 
 void DrawShelf(PageCtx& p) {
@@ -371,7 +433,9 @@ void DrawShelf(PageCtx& p) {
     View& v = V();
     const D2D1_RECT_F& a = p.area;
     Tick(m);
-    if (!toastAsk.empty()) Toast(v, ui.Now(), toastAsk.c_str()), toastAsk.clear();
+    if (shut) shut = false, m.shelf.Purge(); // closed: what was removed is gone now
+    if (std::wstring word = m.shelf.TakeNews(); !word.empty()) Toast(v, ui.Now(), word);
+    if (!toastAsk.empty()) Toast(v, ui.Now(), toastAsk), toastAsk.clear();
     if (ui.Now() - v.agedAt > kAgeEvery) { // a timer does this too; the clock may have jumped past it in sleep
         v.agedAt = ui.Now();
         m.shelf.Age();
@@ -382,6 +446,16 @@ void DrawShelf(PageCtx& p) {
     if (v.menu && !m.shelf.Find(v.menu)) v.menu = 0;
     bool noting = m.shelfField == Model::kShelfNote;
     JobHits job = v.preview || noting ? JobHits{} : JobPress(p, !v.menu && !v.clearMenu); // an open card or a note owns the bottom edge
+    ToastHits toast = ToastPress(p, noting ? kNoteLift : v.preview ? kPreviewLift : job.on ? kJobH + 8 : 0, !v.menu && !v.clearMenu);
+    if (bool key = m.shelf.TakeUndoAsk(); key || toast.h.clicked) {
+        if (m.shelf.Undo()) { // into a stack: its previews moved
+            Forget();
+            if (const sys::ShelfItem* open = m.shelf.Find(v.preview)) v.picks.assign(open->files.size(), false);
+        }
+        Toast(v, ui.Now(), L"Back on the shelf");
+        ui.Wake();
+    }
+    uint64_t was = m.shelf.Version();
     bool live = !v.preview && !v.menu && !v.clearMenu && !noting; // an overlay up: the grid under it is still
     const auto& items = m.shelf.Items();
 
@@ -415,8 +489,10 @@ void DrawShelf(PageCtx& p) {
     Hot(p, grid); // over the cards: the bin must stay in sight
     if (v.preview) Preview(p, a, !v.menu && !v.clearMenu && !noting);
     Ghost(p); // over the open card too: a file carried out of it
-    float lift = JobPill(p, job); // under the menus
+    JobPill(p, job); // under the menus
+    ToastPill(p, toast);
     if (v.menu || v.clearMenu) Menu(p, a);
     if (noting) NoteBar(p, a);
-    ToastPill(p, lift);
+    if (m.shelf.Version() != was) ui.Wake(); // one went: the next frame offers it back
+    m.shelf.HoldUndoKey(m.shelf.Undoable() && Reach(p));
 }

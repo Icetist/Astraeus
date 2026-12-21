@@ -28,6 +28,7 @@ public:
     bool Create();
     void Want(bool up, HMONITOR on); // the drawer's verdict: the desktop is what's under it, or not
     bool Up() const { return wantUp; } // it's there or on its way: the island steps aside
+    bool Holds() const { return ctx != nullptr; } // it has something on the shared device
     void Edit(HMONITOR on, int from = Model::kEditFromLong); // from: which pill was right clicked, for the tab it opens on
     void Studio(HMONITOR on); // the same stage, the wallpaper filling the screen, for arranging the widgets
     bool Editing() const { return editing || leaving; }
@@ -74,10 +75,12 @@ public:
 
     bool Needs() const { return dirty; }
     HANDLE Wait() const { return frameWait; }
+    bool Ready() const { return !frameWait || !dev || devGen != dev->gen || WaitForSingleObject(frameWait, 0) == WAIT_OBJECT_0; } // its own screen can take a frame: asked only right before Frame, the signal is spent here. a lost device's may never come
     void Frame(const Theme& shell);
 
     std::function<void()> onOpen, onEdit, onDone; // a click, a right click, the editor gone
     std::function<void()> onLook, onStudioDone; // the editor wants another theme showing; the widgets editor gone
+    std::function<void()> onTidy; // it's gone, or has rested a while: a good time to hand memory back, if nothing else is moving
     std::function<void()> onDrag; // something dragged onto it: the panel's shelf takes it
     std::function<void(bool held)> onDodge; // asked out of the way: alt held over it, or a middle click or sideways flick
     void Aside(bool on); // an empty region: nothing of it shows and every click lands on what's under it
@@ -98,6 +101,7 @@ private:
         std::vector<int> items; // the set showing now
         std::vector<int> itemsOther; // the other context's set, while split
         bool split = false; // its own widgets when not on desktop
+        bool hideNext = false; // the next event without its title
         int mid = Model::kMidAuto, midOther = Model::kMidAuto; // what holds the middle, for items and for itemsOther
     };
     int itemsCtx = 0; // which context spec.items holds now: 0 the desktop's, 1 over apps
@@ -122,7 +126,8 @@ private:
 
     static LRESULT CALLBACK Proc(HWND, UINT, WPARAM, LPARAM);
     LRESULT Handle(UINT msg, WPARAM wp, LPARAM lp);
-    void Poke() { dirty = true; }
+    void Poke() { dirty = relay = true; }
+    std::wstring Shown() const; // what it shows, as one string to compare
     void Watch(); // what it shows against what it showed: a frame only when that changed; the next lyric line is waited for to the moment
     int Ctx() const { return spec.apps && (editing || leaving ? previewApps : onApp) ? 1 : 0; } // which of its two it is now; the editor shows the tab that's picked
     Spec::Shape& Sh() { return spec.shape[Ctx()]; }
@@ -214,6 +219,7 @@ private:
     bool studio = false; // the stage holds the widgets, not the pill
     float intro = 0; // the editor's backdrop, 0 the real desktop .. 1 the wallpaper
     float inkDark = 0, inkGoal = 0; // clear's ink, eased
+    int inkTick = 0; // seconds toward clear's next look, each pill its own: shared, every other one never got its turn
     double inkDue = 0; // a look at what's behind, once it has settled
     bool inkAfterIntro = false; // and once the editor's backdrop is up
     double lastFrame = 0;
@@ -223,6 +229,10 @@ private:
     Ui ui;
     LPCWSTR cursor = IDC_HAND;
     std::vector<Placed> placed; // this frame's items, for hit tests
+    std::vector<Placed> laid; // the layout itself: kept while only the bars move, its x where each item belongs
+    bool relay = true; // laid is out of date
+    float laidLen = -1, laidThick = -1; // what it was made for
+    std::wstring laidSong;
     Pose drawnPose{}; // where this frame drew it: a click is told which item it landed on
     bool drawnOnce = false;
     int midAt = -1; // which of them holds the middle, where a sung line goes
@@ -250,6 +260,8 @@ private:
     ComPtr<IDXGISwapChain2> swap;
     ComPtr<ID2D1Bitmap1> buf, wall;
     ComPtr<ID2D1Bitmap> wallBlur;
+    ComPtr<IWICBitmap> wallSmall; // the wallpaper for glass, small, in plain memory: it outlives the device, so coming back reads no file
+    std::wstring wallKey; // the file and its write time wallSmall was made from
     D2D1_SIZE_F wallSize{}; // in pixels
     Color wallColor{0.1f, 0.1f, 0.12f, 1}; // no picture: windows' plain color
     DWORD wallPos = 0;

@@ -44,7 +44,10 @@ constexpr float kDefaultWhite = 2.5f; // 200 nits, when windows won't say
 constexpr float kKnee = 0.75f; // highlights above this ease towards white instead of clipping
 constexpr int kLut = 4096; // linear to srgb, finely enough that no banding shows
 constexpr float kHalfMax = 65504; // the largest finite half float
-constexpr UINT kRowsEach = 64; // rows a worker converts at a time
+constexpr UINT kRowsEach = 64; // rows a worker converts, or an encoder is given, at a time
+constexpr int kFullColourFrom = 90; // jpg quality that keeps colour at full size: halved, red and blue words go fuzzy
+constexpr int kSwapTries = 4; // a scanner or a thumbnailer may hold the old file for a moment
+constexpr DWORD kSwapWaitMs = 25;
 
 const std::vector<uint8_t>& Srgb() { // linear 0..1 in kLut steps to srgb 8 bit
     static const std::vector<uint8_t> lut = [] {
@@ -85,12 +88,12 @@ void Parallel(UINT rows, const std::function<void(UINT, UINT)>& f) { // rows spl
     for (auto& t : pool) t.join();
 }
 
-void ToneMap(const uint16_t* half, UINT w, UINT h, float white, uint8_t* out) { // scrgb half floats to srgb bgra
+void ToneMap(const uint8_t* half, size_t pitch, UINT w, UINT h, float white, uint8_t* out) { // scrgb half floats, pitch bytes a row, to srgb bgra
     const auto& lut = Srgb();
     float inv = 1 / white;
     Parallel(h, [&](UINT y0, UINT y1) {
         for (UINT y = y0; y < y1; ++y) {
-            const uint16_t* s = half + (size_t)y * w * 4;
+            const uint16_t* s = (const uint16_t*)(half + y * pitch);
             uint8_t* d = out + (size_t)y * w * 4;
             for (UINT x = 0; x < w; ++x, s += 4, d += 4) {
                 __m128 v = _mm_cvtph_ps(_mm_loadl_epi64((const __m128i*)s)); // four halves at once
@@ -155,7 +158,7 @@ void DrawCursor(Picture& p, const RECT& screen) { // the pointer as windows draw
     DeleteDC(dc);
 }
 
-bool Read(ID3D11Device* dev, ID3D11DeviceContext* ctx, ID3D11Texture2D* tex, UINT w, UINT h, Picture& out, bool hdr, float white) {
+bool Read(ID3D11Device* dev, ID3D11DeviceContext* ctx, ID3D11Texture2D* tex, UINT w, UINT h, Picture& out, bool hdr, bool keepHdr, float white) {
     D3D11_TEXTURE2D_DESC d;
     tex->GetDesc(&d);
     d.Width = w, d.Height = h;
@@ -169,9 +172,11 @@ bool Read(ID3D11Device* dev, ID3D11DeviceContext* ctx, ID3D11Texture2D* tex, UIN
     out.w = w, out.h = h, out.white = white;
     out.px.resize((size_t)w * h * 4);
     if (hdr) {
-        out.hdr.resize((size_t)w * h * 4);
-        for (UINT y = 0; y < h; ++y) memcpy(out.hdr.data() + (size_t)y * w * 4, (const uint8_t*)m.pData + (size_t)y * m.RowPitch, (size_t)w * 8);
-        ToneMap(out.hdr.data(), w, h, white, out.px.data());
+        if (keepHdr) {
+            out.hdr.resize((size_t)w * h * 4);
+            for (UINT y = 0; y < h; ++y) memcpy(out.hdr.data() + (size_t)y * w * 4, (const uint8_t*)m.pData + (size_t)y * m.RowPitch, (size_t)w * 8);
+        }
+        ToneMap((const uint8_t*)m.pData, m.RowPitch, w, h, white, out.px.data()); // straight off the frame: no copy of it just for this
     } else {
         for (UINT y = 0; y < h; ++y) memcpy(out.px.data() + (size_t)y * w * 4, (const uint8_t*)m.pData + (size_t)y * m.RowPitch, (size_t)w * 4);
     }
@@ -183,6 +188,32 @@ bool Opaque(const Picture& p) {
     for (size_t i = 3; i < p.px.size(); i += 4)
         if (p.px[i] != 255) return false;
     return true;
+}
+
+HRESULT Begin(IWICImagingFactory* f, IStream* stream, int format, int quality, UINT w, UINT h, ComPtr<IWICBitmapEncoder>& enc, ComPtr<IWICBitmapFrameEncode>& frame) { // the file's one frame, its options set, waiting for its pixel format
+    ComPtr<IPropertyBag2> bag;
+    const GUID& container = format == kJpg ? GUID_ContainerFormatJpeg : format == kJxr ? GUID_ContainerFormatWmp : GUID_ContainerFormatPng;
+    HRESULT hr;
+    if (FAILED(hr = f->CreateEncoder(container, nullptr, &enc)) || FAILED(hr = enc->Initialize(stream, WICBitmapEncoderNoCache)) || FAILED(hr = enc->CreateNewFrame(&frame, &bag)))
+        return hr;
+    if (bag && format != kPng) {
+        PROPBAG2 opt = {};
+        opt.pstrName = (LPOLESTR)L"ImageQuality";
+        VARIANT v;
+        VariantInit(&v);
+        v.vt = VT_R4;
+        v.fltVal = format == kJxr ? 1.0f : (std::clamp)(quality, 1, 100) / 100.0f; // jxr at full quality: nothing lost
+        bag->Write(1, &opt, &v);
+        if (format == kJpg && quality >= kFullColourFrom) {
+            opt.pstrName = (LPOLESTR)L"JpegYCrCbSubsampling";
+            VariantInit(&v);
+            v.vt = VT_UI1;
+            v.bVal = (BYTE)WICJpegYCrCbSubsampling444;
+            bag->Write(1, &opt, &v);
+        }
+    }
+    if (FAILED(hr = frame->Initialize(bag.Get()))) return hr;
+    return frame->SetSize(w, h);
 }
 
 HRESULT Encode(const Picture& p, IStream* stream, int format, int quality) {
@@ -197,20 +228,7 @@ HRESULT Encode(const Picture& p, IStream* stream, int format, int quality) {
     if (FAILED(hr)) return hr;
     ComPtr<IWICBitmapEncoder> enc;
     ComPtr<IWICBitmapFrameEncode> frame;
-    ComPtr<IPropertyBag2> bag;
-    const GUID& container = format == kJpg ? GUID_ContainerFormatJpeg : format == kJxr ? GUID_ContainerFormatWmp : GUID_ContainerFormatPng;
-    if (FAILED(hr = f->CreateEncoder(container, nullptr, &enc)) || FAILED(hr = enc->Initialize(stream, WICBitmapEncoderNoCache)) || FAILED(hr = enc->CreateNewFrame(&frame, &bag)))
-        return hr;
-    if (bag && format != kPng) {
-        PROPBAG2 opt = {};
-        opt.pstrName = (LPOLESTR)L"ImageQuality";
-        VARIANT v;
-        VariantInit(&v);
-        v.vt = VT_R4;
-        v.fltVal = format == kJxr ? 1.0f : (std::clamp)(quality, 1, 100) / 100.0f; // jxr at full quality: nothing lost
-        bag->Write(1, &opt, &v);
-    }
-    if (FAILED(hr = frame->Initialize(bag.Get())) || FAILED(hr = frame->SetSize(p.w, p.h))) return hr;
+    if (FAILED(hr = Begin(f.Get(), stream, format, quality, p.w, p.h, enc, frame))) return hr;
     WICPixelFormatGUID want = hdr ? GUID_WICPixelFormat64bppRGBAHalf : (format == kJpg || !alpha) ? GUID_WICPixelFormat24bppBGR : GUID_WICPixelFormat32bppBGRA; // opaque pngs leave the alpha out: smaller, the same picture
     WICPixelFormatGUID have = want;
     if (FAILED(hr = frame->SetPixelFormat(&have))) return hr;
@@ -225,11 +243,49 @@ HRESULT Encode(const Picture& p, IStream* stream, int format, int quality) {
     return enc->Commit();
 }
 
+void Straight(uint8_t* p, size_t pixels) { // the colour taken back out of its alpha
+    for (uint8_t* end = p + pixels * 4; p < end; p += 4) {
+        const uint8_t a = p[3];
+        if (a == 255 || a == 0) continue;
+        for (int i = 0; i < 3; ++i) p[i] = (uint8_t)(std::min)(255, p[i] * 255 / a);
+    }
+}
+
+void Pack(uint8_t* p, size_t pixels) { // the alpha squeezed out, in place: it only ever writes behind what it reads
+    const uint8_t* s = p;
+    for (size_t i = 0; i < pixels; ++i, s += 4, p += 3) p[0] = s[0], p[1] = s[1], p[2] = s[2];
+}
+
+HRESULT Encode(const Source& s, IStream* stream, int format, int quality) { // as above, from rows as they come: png and jpg
+    if (!s.w || !s.h || !s.step || !s.rows) return E_INVALIDARG;
+    ComPtr<IWICImagingFactory> f;
+    ComPtr<IWICBitmapEncoder> enc;
+    ComPtr<IWICBitmapFrameEncode> frame;
+    HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&f));
+    if (FAILED(hr) || FAILED(hr = Begin(f.Get(), stream, format, quality, s.w, s.h, enc, frame))) return hr;
+    const bool alpha = s.alpha && format != kJpg;
+    const WICPixelFormatGUID want = alpha ? GUID_WICPixelFormat32bppBGRA : GUID_WICPixelFormat24bppBGR;
+    WICPixelFormatGUID have = want;
+    if (FAILED(hr = frame->SetPixelFormat(&have))) return hr;
+    if (have != want) return WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT; // windows' own png and jpg writers take both
+    std::vector<uint8_t> buf((size_t)s.w * s.step * 4);
+    const UINT stride = s.w * (alpha ? 4 : 3);
+    for (UINT y = 0; y < s.h; y += s.step) {
+        const UINT n = (std::min)(s.step, s.h - y);
+        if (!s.rows(y, n, buf.data())) return E_FAIL;
+        if (alpha) Straight(buf.data(), (size_t)s.w * n);
+        else Pack(buf.data(), (size_t)s.w * n);
+        if (FAILED(hr = frame->WritePixels(n, stride, stride * n, buf.data()))) return hr;
+    }
+    if (FAILED(hr = frame->Commit())) return hr;
+    return enc->Commit();
+}
+
 }
 
 namespace {
 
-bool Through(const WGC::GraphicsCaptureItem& item, bool cursor, bool hdr, float white, Picture& out) { // one frame of windows' capture of a window or a screen
+bool Through(const WGC::GraphicsCaptureItem& item, bool cursor, bool hdr, bool keepHdr, float white, Picture& out) { // one frame of windows' capture of a window or a screen
     ComPtr<ID3D11Device> dev;
     ComPtr<ID3D11DeviceContext> ctx;
     ComPtr<IDXGIDevice> dxgi;
@@ -258,7 +314,7 @@ bool Through(const WGC::GraphicsCaptureItem& item, bool cursor, bool hdr, float 
             auto access = frame.Surface().as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
             ComPtr<ID3D11Texture2D> tex;
             ok = SUCCEEDED(access->GetInterface(IID_PPV_ARGS(&tex))) && size.Width > 0 && size.Height > 0 &&
-                 Read(dev.Get(), ctx.Get(), tex.Get(), (UINT)size.Width, (UINT)size.Height, out, hdr, white);
+                 Read(dev.Get(), ctx.Get(), tex.Get(), (UINT)size.Width, (UINT)size.Height, out, hdr, keepHdr, white);
         }
     }
     pool.FrameArrived(token);
@@ -268,7 +324,7 @@ bool Through(const WGC::GraphicsCaptureItem& item, bool cursor, bool hdr, float 
     return ok && !out.Empty();
 }
 
-bool Monitor(HMONITOR mon, bool cursor, Picture& out) {
+bool Monitor(HMONITOR mon, bool cursor, bool keepHdr, Picture& out) {
     try {
         MONITORINFOEXW mi = {};
         mi.cbSize = sizeof mi;
@@ -290,7 +346,7 @@ bool Monitor(HMONITOR mon, bool cursor, Picture& out) {
         auto interop = winrt::get_activation_factory<WGC::GraphicsCaptureItem, IGraphicsCaptureItemInterop>();
         WGC::GraphicsCaptureItem item{nullptr};
         if (FAILED(interop->CreateForMonitor(mon, winrt::guid_of<WGC::GraphicsCaptureItem>(), winrt::put_abi(item))) || !item) return false;
-        return Through(item, cursor, hdr, white, out);
+        return Through(item, cursor, hdr, keepHdr, white, out);
     } catch (...) {
         return false;
     }
@@ -298,7 +354,7 @@ bool Monitor(HMONITOR mon, bool cursor, Picture& out) {
 
 }
 
-std::vector<Screen> Screens(bool cursor) {
+std::vector<Screen> Screens(bool cursor, bool keepHdr) {
     std::vector<Screen> out;
     ComPtr<IDXGIFactory1> factory;
     if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) return out;
@@ -333,7 +389,7 @@ std::vector<Screen> Screens(bool cursor) {
                 Screen s;
                 s.mon = d.Monitor;
                 s.rc = d.DesktopCoordinates;
-                if (Monitor(d.Monitor, cursor, s.pic)) out.push_back(std::move(s));
+                if (Monitor(d.Monitor, cursor, keepHdr, s.pic)) out.push_back(std::move(s));
                 continue;
             }
             ComPtr<ID3D11Texture2D> tex;
@@ -343,7 +399,7 @@ std::vector<Screen> Screens(bool cursor) {
             if (SUCCEEDED(res.As(&tex))) {
                 D3D11_TEXTURE2D_DESC td;
                 tex->GetDesc(&td);
-                if (Read(dev.Get(), ctx.Get(), tex.Get(), td.Width, td.Height, s.pic, hdr, hdr ? SdrWhite(d.DeviceName) : 1)) {
+                if (Read(dev.Get(), ctx.Get(), tex.Get(), td.Width, td.Height, s.pic, hdr, keepHdr, hdr ? SdrWhite(d.DeviceName) : 1)) {
                     s.pic = Rotate(std::move(s.pic), d.Rotation);
                     if (cursor) DrawCursor(s.pic, s.rc);
                     out.push_back(std::move(s));
@@ -361,7 +417,7 @@ bool Window(HWND w, bool cursor, Picture& out) {
         auto interop = winrt::get_activation_factory<WGC::GraphicsCaptureItem, IGraphicsCaptureItemInterop>();
         WGC::GraphicsCaptureItem item{nullptr};
         if (FAILED(interop->CreateForWindow(w, winrt::guid_of<WGC::GraphicsCaptureItem>(), winrt::put_abi(item))) || !item) return false;
-        return Through(item, cursor, false, 1, out);
+        return Through(item, cursor, false, false, 1, out); // always caught as sdr
     } catch (...) {
         return false;
     }
@@ -381,14 +437,105 @@ Picture Crop(const Picture& p, const RECT& r) {
     return o;
 }
 
-bool Save(const Picture& p, const std::wstring& path, int format, int quality) {
-    if (p.Empty()) return false;
+namespace {
+
+bool There(const std::wstring& path) { return GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES; }
+
+std::wstring TempBeside(const std::wstring& path) { // the same folder, so the same drive: putting it in place is a rename
+    size_t slash = path.find_last_of(L"\\/");
+    wchar_t name[48];
+    swprintf_s(name, L"~shot%08lx%08lx%08lx.tmp", GetCurrentProcessId(), GetCurrentThreadId(), GetTickCount());
+    return (slash == std::wstring::npos ? std::wstring() : path.substr(0, slash + 1)) + name;
+}
+
+bool Flush(const std::wstring& path) { // on the disk before it takes the old one's place: a power cut leaves one or the other
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    bool ok = FlushFileBuffers(f) != 0;
+    CloseHandle(f);
+    return ok;
+}
+
+bool PutInPlace(const std::wstring& temp, const std::wstring& path, bool fresh) {
+    for (int i = 1;; ++i) {
+        if (fresh) {
+            if (MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_WRITE_THROUGH)) return true; // looked for and put there in one step: nothing slips in between
+            if (There(path)) return DeleteFileW(temp.c_str()), true;
+            if (i >= kSwapTries) return false;
+            Sleep(kSwapWaitMs);
+            continue;
+        }
+        if (There(path) && ReplaceFileW(path.c_str(), temp.c_str(), nullptr, REPLACEFILE_IGNORE_MERGE_ERRORS | REPLACEFILE_IGNORE_ACL_ERRORS, nullptr, nullptr)) return true; // keeps the old file's permissions and its date made
+        if (MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return true; // a new file, or a drive that can't do the other
+        if (i >= kSwapTries) return false;
+        Sleep(kSwapWaitMs);
+    }
+}
+
+}
+
+namespace {
+
+bool Whole(const std::wstring& path, bool fresh, const std::function<HRESULT(IStream*)>& write) { // whole or not at all: what's there already isn't touched until the new one is complete
+    const std::wstring temp = TempBeside(path);
     ComPtr<IStream> s;
-    if (FAILED(SHCreateStreamOnFileEx(path.c_str(), STGM_CREATE | STGM_WRITE | STGM_SHARE_EXCLUSIVE, FILE_ATTRIBUTE_NORMAL, TRUE, nullptr, &s))) return false;
-    HRESULT hr = Encode(p, s.Get(), format, quality);
+    if (FAILED(SHCreateStreamOnFileEx(temp.c_str(), STGM_FAILIFTHERE | STGM_WRITE | STGM_SHARE_EXCLUSIVE, FILE_ATTRIBUTE_NORMAL, TRUE, nullptr, &s))) return false;
+    HRESULT hr = E_OUTOFMEMORY;
+    try {
+        hr = write(s.Get());
+    } catch (const std::bad_alloc&) { // the half-made file still goes
+    }
+    if (SUCCEEDED(hr)) hr = s->Commit(STGC_DEFAULT); // the last of it may fail on a full disk: heard here, not lost when it closes
     s.Reset();
-    if (FAILED(hr)) DeleteFileW(path.c_str()); // half a picture is no picture
-    return SUCCEEDED(hr);
+    const bool had = There(path);
+    const bool ready = SUCCEEDED(hr) && Flush(temp);
+    if (ready && PutInPlace(temp, path, fresh)) return true;
+    if (!ready || !had || There(path)) DeleteFileW(temp.c_str()); // only ever our own file, and not when windows lost the old one half way: then it's the only copy
+    return false;
+}
+
+}
+
+Source Rows(const Picture& p) {
+    Source s;
+    s.w = p.w, s.h = p.h, s.step = kRowsEach;
+    s.alpha = !Opaque(p);
+    s.rows = [&p](UINT y, UINT rows, uint8_t* out) {
+        memcpy(out, p.px.data() + (size_t)y * p.w * 4, (size_t)rows * p.w * 4);
+        return true;
+    };
+    return s;
+}
+
+bool Save(const Picture& p, const std::wstring& path, int format, int quality, bool fresh) {
+    return !p.Empty() && Whole(path, fresh, [&](IStream* s) { return Encode(p, s, format, quality); });
+}
+
+bool Save(const Source& p, const std::wstring& path, int format, int quality, bool fresh) {
+    return Whole(path, fresh, [&](IStream* s) { return Encode(p, s, format, quality); });
+}
+
+bool SaveFile(const std::vector<uint8_t>& file, const std::wstring& path, bool fresh) {
+    if (file.empty() || file.size() > ULONG_MAX) return false;
+    return Whole(path, fresh, [&](IStream* s) {
+        ULONG wrote = 0;
+        HRESULT hr = s->Write(file.data(), (ULONG)file.size(), &wrote);
+        return SUCCEEDED(hr) && wrote != file.size() ? E_FAIL : hr;
+    });
+}
+
+bool Png(const Source& p, std::vector<uint8_t>& out) {
+    out.clear();
+    ComPtr<IStream> mem;
+    HGLOBAL g = nullptr; // the stream's own: it goes with it
+    STATSTG st = {};
+    if (FAILED(CreateStreamOnHGlobal(nullptr, TRUE, &mem)) || FAILED(Encode(p, mem.Get(), kPng, 100)) || FAILED(mem->Stat(&st, STATFLAG_NONAME)) || FAILED(GetHGlobalFromStream(mem.Get(), &g)))
+        return false;
+    const auto* bytes = (const uint8_t*)GlobalLock(g);
+    if (!bytes) return false;
+    out.assign(bytes, bytes + (size_t)st.cbSize.QuadPart);
+    GlobalUnlock(g);
+    return !out.empty();
 }
 
 bool Text(const Picture& p, std::wstring& out) {
@@ -442,54 +589,87 @@ bool CopyText(HWND owner, const std::wstring& s) {
     return ok;
 }
 
-bool Copy(HWND owner, const Picture& p) {
-    if (p.Empty()) return false;
-    ComPtr<IStream> mem;
-    std::vector<uint8_t> png;
-    if (SUCCEEDED(CreateStreamOnHGlobal(nullptr, TRUE, &mem)) && SUCCEEDED(Encode(p, mem.Get(), kPng, 100))) {
-        HGLOBAL g = nullptr;
-        STATSTG st = {};
-        if (SUCCEEDED(mem->Stat(&st, STATFLAG_NONAME)) && SUCCEEDED(GetHGlobalFromStream(mem.Get(), &g)))
-            if (const uint8_t* b = (const uint8_t*)GlobalLock(g)) png.assign(b, b + st.cbSize.QuadPart), GlobalUnlock(g);
-    }
-    size_t pixels = (size_t)p.w * p.h * 4;
+namespace {
+
+HGLOBAL NewDib(UINT w, UINT ht, uint8_t*& bits) { // straight alpha, bottom up, as most apps read it; locked, for its pixels
+    size_t pixels = (size_t)w * ht * 4;
     HGLOBAL dib = GlobalAlloc(GMEM_MOVEABLE, sizeof(BITMAPV5HEADER) + pixels);
-    if (dib) { // straight alpha, bottom up, as most apps read it
-        auto* h = (BITMAPV5HEADER*)GlobalLock(dib);
-        *h = {};
-        h->bV5Size = sizeof *h, h->bV5Width = (LONG)p.w, h->bV5Height = (LONG)p.h, h->bV5Planes = 1, h->bV5BitCount = 32, h->bV5Compression = BI_BITFIELDS;
-        h->bV5RedMask = 0x00FF0000, h->bV5GreenMask = 0x0000FF00, h->bV5BlueMask = 0x000000FF, h->bV5AlphaMask = 0xFF000000;
-        h->bV5CSType = LCS_sRGB, h->bV5Intent = LCS_GM_IMAGES, h->bV5SizeImage = (DWORD)pixels;
-        uint8_t* d = (uint8_t*)(h + 1);
-        for (UINT y = 0; y < p.h; ++y) {
-            const uint8_t* s = p.px.data() + (size_t)(p.h - 1 - y) * p.w * 4;
-            uint8_t* o = d + (size_t)y * p.w * 4;
-            for (UINT x = 0; x < p.w; ++x, s += 4, o += 4) {
-                uint8_t a = s[3];
-                if (a == 255 || a == 0) o[0] = s[0], o[1] = s[1], o[2] = s[2];
-                else o[0] = (uint8_t)(s[0] * 255 / a), o[1] = (uint8_t)(s[1] * 255 / a), o[2] = (uint8_t)(s[2] * 255 / a);
-                o[3] = a;
-            }
-        }
-        GlobalUnlock(dib);
+    if (!dib) return nullptr;
+    auto* h = (BITMAPV5HEADER*)GlobalLock(dib);
+    if (!h) {
+        GlobalFree(dib);
+        return nullptr;
     }
+    *h = {};
+    h->bV5Size = sizeof *h, h->bV5Width = (LONG)w, h->bV5Height = (LONG)ht, h->bV5Planes = 1, h->bV5BitCount = 32, h->bV5Compression = BI_BITFIELDS;
+    h->bV5RedMask = 0x00FF0000, h->bV5GreenMask = 0x0000FF00, h->bV5BlueMask = 0x000000FF, h->bV5AlphaMask = 0xFF000000;
+    h->bV5CSType = LCS_sRGB, h->bV5Intent = LCS_GM_IMAGES, h->bV5SizeImage = (DWORD)pixels;
+    bits = (uint8_t*)(h + 1);
+    return dib;
+}
+
+HGLOBAL DibOf(const std::vector<uint8_t>& png) { // the picture as a bitmap
+    ComPtr<IWICImagingFactory> f;
+    ComPtr<IWICStream> mem;
+    ComPtr<IWICBitmapDecoder> dec;
+    ComPtr<IWICBitmapFrameDecode> frame;
+    ComPtr<IWICBitmapSource> src;
+    UINT w = 0, h = 0;
+    if (png.empty() || png.size() > MAXDWORD || FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&f))) || FAILED(f->CreateStream(&mem)) ||
+        FAILED(mem->InitializeFromMemory(const_cast<BYTE*>(png.data()), (DWORD)png.size())) || FAILED(f->CreateDecoderFromStream(mem.Get(), nullptr, WICDecodeMetadataCacheOnDemand, &dec)) ||
+        FAILED(dec->GetFrame(0, &frame)) || FAILED(WICConvertBitmapSource(GUID_WICPixelFormat32bppBGRA, frame.Get(), &src)) || FAILED(src->GetSize(&w, &h)) || !w || !h ||
+        (uint64_t)w * h * 4 > UINT_MAX)
+        return nullptr;
+    uint8_t* d = nullptr;
+    HGLOBAL dib = NewDib(w, h, d);
+    if (!dib) return nullptr;
+    const size_t row = (size_t)w * 4;
+    const bool ok = SUCCEEDED(src->CopyPixels(nullptr, w * 4, (UINT)(row * h), d));
+    for (UINT y = 0; ok && y < h / 2; ++y) std::swap_ranges(d + y * row, d + (y + 1) * row, d + (h - 1 - y) * row); // read top down, then turned over in place: no second copy
+    GlobalUnlock(dib);
+    if (ok) return dib;
+    GlobalFree(dib);
+    return nullptr;
+}
+
+HGLOBAL BytesBlock(const std::vector<uint8_t>& bytes) {
+    HGLOBAL g = bytes.empty() ? nullptr : GlobalAlloc(GMEM_MOVEABLE, bytes.size());
+    if (!g) return nullptr;
+    void* to = GlobalLock(g);
+    if (!to) {
+        GlobalFree(g);
+        return nullptr;
+    }
+    memcpy(to, bytes.data(), bytes.size());
+    GlobalUnlock(g);
+    return g;
+}
+
+bool Hand(UINT format, HGLOBAL g) { // the clipboard owns it from here, or nobody does
+    if (!g) return false;
+    if (SetClipboardData(format, g)) return true;
+    GlobalFree(g);
+    return false;
+}
+
+}
+
+bool Offer(HWND owner, const std::vector<uint8_t>& png) {
+    HGLOBAL g = BytesBlock(png);
+    if (!g) return false;
     if (!OpenClipboard(owner)) {
-        if (dib) GlobalFree(dib);
+        GlobalFree(g);
         return false;
     }
     EmptyClipboard();
-    bool ok = false;
-    if (dib && SetClipboardData(CF_DIBV5, dib)) ok = true;
-    else if (dib) GlobalFree(dib);
-    if (!png.empty())
-        if (HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE, png.size())) {
-            memcpy(GlobalLock(g), png.data(), png.size());
-            GlobalUnlock(g);
-            if (SetClipboardData(RegisterClipboardFormatW(L"PNG"), g)) ok = true; // what browsers, discord and office take first: no quality lost
-            else GlobalFree(g);
-        }
+    SetClipboardData(CF_DIBV5, nullptr); // promised, not made: it's many times the png's size and most apps never ask
+    const bool ok = Hand(RegisterClipboardFormatW(L"PNG"), g); // what browsers, chats and office take first: no quality lost
     CloseClipboard();
     return ok;
+}
+
+void Render(UINT format, const std::vector<uint8_t>& png) {
+    if (format == CF_DIBV5) Hand(CF_DIBV5, DibOf(png));
 }
 
 }

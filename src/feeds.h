@@ -36,6 +36,7 @@ std::wstring Setting(const char* key); // plain settings, under the app's own ke
 void SetSetting(const char* key, const std::wstring& value);
 std::wstring Secret(const char* key); // a key or token: encrypted for this windows user, never written in the clear
 void SetSecret(const char* key, const std::wstring& value);
+bool IsSecret(const wchar_t* name); // is this registry value one of the accounts' keys: those never leave this pc
 
 struct Used { // today's or the week's time in one app
     std::wstring app;

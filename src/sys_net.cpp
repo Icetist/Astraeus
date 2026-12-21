@@ -1,12 +1,15 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <iphlpapi.h>
+#include <netlistmgr.h>
 #include <netioapi.h>
 #include <wlanapi.h>
 #include <winhttp.h>
 
 #include "sys.h"
+#include "version.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <mutex>
@@ -14,12 +17,42 @@
 
 namespace sys {
 
+namespace {
+
+std::wstring ListedName(const GUID& adapter) {  // the network's name as windows lists it: that list isn't behind location access, wi-fi's own is
+    const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    std::wstring name;
+    INetworkListManager* nlm = nullptr;
+    IEnumNetworkConnections* all = nullptr;
+    if (SUCCEEDED(CoCreateInstance(__uuidof(NetworkListManager), nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&nlm))) && SUCCEEDED(nlm->GetNetworkConnections(&all)) && all) {
+        INetworkConnection* c = nullptr;
+        ULONG got = 0;
+        while (name.empty() && all->Next(1, &c, &got) == S_OK && c) {
+            GUID id{};
+            INetwork* net = nullptr;
+            BSTR b = nullptr;
+            if (SUCCEEDED(c->GetAdapterId(&id)) && id == adapter && SUCCEEDED(c->GetNetwork(&net)) && net && SUCCEEDED(net->GetName(&b)) && b) name.assign(b, SysStringLen(b));
+            if (b) SysFreeString(b);
+            if (net) net->Release();
+            c->Release();
+        }
+    }
+    if (all) all->Release();
+    if (nlm) nlm->Release();
+    if (SUCCEEDED(com)) CoUninitialize();
+    return name;
+}
+
+}  // namespace
+
 namespace detail {
 
 constexpr int kResolveMs = 10000;  // dns timeout
 constexpr int kConnMs = 10000;
 constexpr int kSendMs = 10000;
 constexpr int kRecvMs = 15000;  // longer, slow apis stream late
+constexpr ULONGLONG kRetryCapSec = 24 * 60 * 60;  // no server gets to silence us for more than a day
+constexpr wchar_t kAgent[] = L"Astraeus v" APP_VER_W L" (https://github.com/Icetist/Astraeus)";  // who asks and where to find us: the free services want both
 
 namespace {
 
@@ -39,6 +72,20 @@ struct HttpH {  // raii winhttp handle
         if (h) WinHttpCloseHandle(h);
     }
 };
+
+DWORD RetryAfter(HINTERNET req) {  // seconds the server asks us to stay away, 0 if it doesn't say; it may give a number or a date
+    wchar_t text[64] = {};
+    DWORD bytes = sizeof(text) - sizeof(wchar_t);
+    if (!WinHttpQueryHeaders(req, WINHTTP_QUERY_RETRY_AFTER, WINHTTP_HEADER_NAME_BY_INDEX, text, &bytes, WINHTTP_NO_HEADER_INDEX)) return 0;
+    if (text[0] >= L'0' && text[0] <= L'9') return static_cast<DWORD>((std::min)(_wcstoui64(text, nullptr, 10), kRetryCapSec));
+    SYSTEMTIME when{};
+    FILETIME at{}, now{};
+    if (!WinHttpTimeToSystemTime(text, &when) || !SystemTimeToFileTime(&when, &at)) return 0;
+    GetSystemTimeAsFileTime(&now);
+    const ULONGLONG a = (static_cast<ULONGLONG>(at.dwHighDateTime) << 32) | at.dwLowDateTime;
+    const ULONGLONG n = (static_cast<ULONGLONG>(now.dwHighDateTime) << 32) | now.dwLowDateTime;
+    return a <= n ? 0 : static_cast<DWORD>((std::min)((a - n) / 10000000 + 1, kRetryCapSec));  // 100 ns ticks, rounded up
+}
 
 class LiveReq {  // publishes request handle so another thread can cancel
 public:
@@ -77,8 +124,12 @@ void HttpCancel(std::atomic<bool>& stop, std::atomic<void*>& slot) {
     if (void* h = slot.exchange(nullptr)) WinHttpCloseHandle(static_cast<HINTERNET>(h));  // cancel closes handle to unblock read
 }
 
-bool HttpGet(const wchar_t* url, std::string& body, std::atomic<bool>& stop, std::atomic<void*>& slot, size_t maxBytes, std::wstring* redirect) {
+// as HttpGet, and says how the server answered: the status, 0 if it never did, and the seconds it asks to wait when busy
+bool HttpAsk(const wchar_t* url, std::string& body, std::atomic<bool>& stop, std::atomic<void*>& slot, size_t maxBytes, std::wstring* redirect, DWORD* answered,
+             DWORD* retrySec) {
     body.clear();
+    if (answered) *answered = 0;
+    if (retrySec) *retrySec = 0;
     if (redirect) redirect->clear();
     if (!url || stop.load()) return false;
 
@@ -101,7 +152,7 @@ bool HttpGet(const wchar_t* url, std::string& body, std::atomic<bool>& stop, std
     const bool secure = uc.nScheme == INTERNET_SCHEME_HTTPS;
 
     static const HINTERNET session = [] {  // one session for the app's life: connections to a host are kept alive and reused, no new handshake per request
-        HINTERNET s = WinHttpOpen(L"Astraeus/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);  // honors system/pac proxy
+        HINTERNET s = WinHttpOpen(kAgent, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);  // honors system/pac proxy
         if (s) WinHttpSetTimeouts(s, kResolveMs, kConnMs, kSendMs, kRecvMs);  // ms; defaults are too long
         return s;
     }();
@@ -134,6 +185,8 @@ bool HttpGet(const wchar_t* url, std::string& body, std::atomic<bool>& stop, std
         LogHttp(L"status", status);
         return false;
     }
+    if (answered) *answered = status;
+    if (retrySec && (status == 429 || status == 503)) *retrySec = RetryAfter(req);
     if (redirect && status >= 300 && status < 400) {
         wchar_t where[2048] = {};
         DWORD bytes = sizeof(where);
@@ -146,6 +199,10 @@ bool HttpGet(const wchar_t* url, std::string& body, std::atomic<bool>& stop, std
         return false;
     }
     return ReadBody(req, body, active, maxBytes) && !body.empty();  // empty body counts as failure
+}
+
+bool HttpGet(const wchar_t* url, std::string& body, std::atomic<bool>& stop, std::atomic<void*>& slot, size_t maxBytes, std::wstring* redirect) {
+    return HttpAsk(url, body, stop, slot, maxBytes, redirect, nullptr, nullptr);
 }
 
 }
@@ -282,15 +339,18 @@ struct NetSrc::Impl {
     }
 
     void QueryWlan() {
-        if (wlanBad) return;
-        if (!wlan) {
+        if (!wlan && !wlanBad) {
             DWORD wlanVer = 0;
             if (WlanOpenHandle(2, nullptr, &wlanVer, &wlan) != ERROR_SUCCESS) {  // 2 = vista+ client api
-                OutputDebugStringW(L"[sys] WlanOpenHandle failed; SSID unavailable\n");
+                OutputDebugStringW(L"[sys] WlanOpenHandle failed; name from the network list\n");
                 wlan = nullptr;
                 wlanBad = true;
-                return;
             }
+        }
+        if (wlanBad) {
+            GUID ifGuid{};
+            if (ConvertInterfaceLuidToGuid(&luid, &ifGuid) == NO_ERROR) ssid = ListedName(ifGuid);
+            return;
         }
         GUID ifGuid{};
         if (ConvertInterfaceLuidToGuid(&luid, &ifGuid) != NO_ERROR) return;  // wlan api keys by guid not luid
@@ -298,8 +358,13 @@ struct NetSrc::Impl {
         DWORD size = 0;
         WLAN_CONNECTION_ATTRIBUTES* attrs = nullptr;
         WLAN_OPCODE_VALUE_TYPE type{};
-        if (WlanQueryInterface(wlan, &ifGuid, wlan_intf_opcode_current_connection, nullptr, &size,
-                               reinterpret_cast<void**>(&attrs), &type) != ERROR_SUCCESS || !attrs) {  // api allocates attrs
+        const DWORD rc = WlanQueryInterface(wlan, &ifGuid, wlan_intf_opcode_current_connection, nullptr, &size, reinterpret_cast<void**>(&attrs), &type);  // api allocates attrs
+        if (rc != ERROR_SUCCESS || !attrs) {  // access denied: location is off, and windows 11 24h2 on hides the name behind it
+            wchar_t line[96];
+            swprintf_s(line, L"[sys] wi-fi connection query failed: %lu; name from the network list\n", rc);
+            OutputDebugStringW(line);
+            if (attrs) WlanFreeMemory(attrs);
+            ssid = ListedName(ifGuid);
             return;
         }
         if (attrs->isState == wlan_interface_state_connected) {
@@ -402,6 +467,7 @@ Net NetSrc::Sample(bool refreshInfo, bool wlanNow) {
         n.adapter = impl->adapter;
         n.lanIp = impl->lanIp;
         n.ssid = impl->ssid;
+        n.wifiLink = impl->online && impl->ifType == IF_TYPE_IEEE80211;
         n.signal = impl->signal;
         std::lock_guard<std::mutex> lock(impl->wanMu);  // worker may be writing wanIp
         n.wanIp = impl->wanIp;

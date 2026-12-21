@@ -917,7 +917,7 @@ winrt::fire_and_forget StartRadios(RadioP s) { // also the later lookups: a radi
         WR::Radio wifi{nullptr}, bt{nullptr};
         for (const auto& r : radios) {
             const auto kind = r.Kind();
-            if (kind == WR::RadioKind::WiFi && !wifi && !haveW) wifi = r; // first of each kind wins
+            if (kind == WR::RadioKind::WiFi && !haveW && (!wifi || (wifi.State() != WR::RadioState::On && r.State() == WR::RadioState::On))) wifi = r; // the one that's on: a pc can list a second, switched-off or virtual one first
             else if (kind == WR::RadioKind::Bluetooth && !bt && !haveB) bt = r;
         }
         if (!wifi && !bt) co_return; // nothing new: still missing, or both were already there

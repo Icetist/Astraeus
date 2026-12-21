@@ -3,13 +3,13 @@
 // (its sounds; what it shows is picked on the screen), and every setting the recorder and the screenshots have.
 #include <windows.h>
 #include <shellapi.h>
-#include <shobjidl.h>
-#include <wincodec.h>
 
 #include <algorithm>
 #include <cmath>
-#include <map>
+#include <functional>
+#include <set>
 
+#include "artqueue.h"
 #include "glyphs.h"
 #include "page_sheet.h"
 #include "sys_clips.h"
@@ -30,6 +30,7 @@ constexpr float kMenuW = 196, kMenuRow = 30, kMenuPad = 5; // a thumbnail's righ
 constexpr float kChooseHead = 22, kChooseGap = 10, kKindGap = 12; // under the screenshots/recordings switch
 constexpr float kFoldW = 96; // the lately fold's button: its word and chevron
 constexpr UINT kThumbPx = 320;
+constexpr double kThumbAt = 1.0; // a recording's own picture: a second in, past any black first frame
 const int kDelays[] = {0, 3, 5, 10};
 const int kFpsChoices[] = {30, 60, 120, 144};
 const int kHeights[] = {0, 1440, 1080, 720};
@@ -41,9 +42,8 @@ struct Item {
 };
 std::vector<Item> recent;
 int listedEpoch = -1, listedVisit = -1;
-std::map<std::wstring, ComPtr<ID2D1Bitmap>> art;
-std::map<std::wstring, ULONGLONG> artTried; // when a picture was last asked for
-constexpr ULONGLONG kArtRetryMs = 2000;
+constexpr ULONGLONG kArtRetryMs = 2000; // none yet: windows may still be making it, asked again after this
+ArtQueue art(kArtCap, kArtRetryMs);
 float scrollMain = 0, scrollSide = 0, mainH = 0, sideH = 0;
 bool showVideos = false; // the recordings shown rather than the screenshots
 std::wstring menuPath; // the screenshot or recording right-clicked; empty: no menu
@@ -120,31 +120,26 @@ void List(Model& m) { // the newest screenshots and the newest recordings, each 
     recent = std::move(kept);
 }
 
-ID2D1Bitmap* Thumb(Ui& ui, const Item& it) { // a picture's own pixels, or a video's frame from windows' thumbnail cache
-    Canvas& c = ui.C();
-    auto f = art.find(it.path);
-    if (f != art.end() && (f->second || GetTickCount64() - artTried[it.path] < kArtRetryMs)) return f->second.Get(); // none yet: windows may still be making it, asked again shortly
-    if (art.size() >= kArtCap) art.clear(), artTried.clear();
-    ComPtr<ID2D1Bitmap> bmp;
-    if (!it.video) {
-        if (ComPtr<IWICBitmapSource> src = gfx::DecodeFile(it.path.c_str(), kThumbPx)) c.Target()->CreateBitmapFromWicBitmap(src.Get(), nullptr, &bmp);
-    } else {
-        ComPtr<IShellItemImageFactory> sh;
-        HBITMAP hb = nullptr;
-        ComPtr<IWICImagingFactory> wic;
-        ComPtr<IWICBitmap> wb;
-        if (SUCCEEDED(SHCreateItemFromParsingName(it.path.c_str(), nullptr, IID_PPV_ARGS(&sh))) && SUCCEEDED(sh->GetImage({(LONG)kThumbPx, (LONG)kThumbPx}, SIIGBF_BIGGERSIZEOK, &hb)) &&
-            SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic))) && SUCCEEDED(wic->CreateBitmapFromHBITMAP(hb, nullptr, WICBitmapIgnoreAlpha, &wb))) {
-            ComPtr<IWICFormatConverter> conv;
-            if (SUCCEEDED(wic->CreateFormatConverter(&conv)) && SUCCEEDED(conv->Initialize(wb.Get(), GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom)))
-                c.Target()->CreateBitmapFromWicBitmap(conv.Get(), nullptr, &bmp);
-        }
-        if (hb) DeleteObject(hb);
-    }
-    art[it.path] = bmp;
-    artTried[it.path] = GetTickCount64();
-    if (!bmp) ui.KeepAlive(); // a frame again soon, to ask once more
-    return bmp.Get();
+std::wstring ArtKey(const Item& it) { // saved again over itself, it's another picture
+    return it.path + L"|" + std::to_wstring(((uint64_t)it.at.dwHighDateTime << 32) | it.at.dwLowDateTime);
+}
+
+bool ShotPic(const std::wstring& key, ArtQueue::Picture& out) { return ArtQueue::Decode(ArtQueue::Path(key), kThumbPx, out); }
+
+bool RecPic(const std::wstring& key, ArtQueue::Picture& out) { // from windows' thumbnail cache, or a frame of our own when it has none
+    std::wstring path = ArtQueue::Path(key);
+    if (!sys::clips::Thumb(path, kThumbPx, out)) return sys::clips::Frame(path, kThumbAt, kThumbPx, out);
+    ArtQueue::Shrink(out, kThumbPx); // windows hands over the next size it keeps, well past what was asked for
+    return true;
+}
+
+ID2D1Bitmap* Thumb(PageCtx& p, const Item& it) { return art.Get(p.ui.C(), p.m.notify, ArtKey(it), it.video ? RecPic : ShotPic); } // null until it's made: the tile stays plain
+
+void Relist(Model& m) { // the folders read again; the pictures of what's still there stay
+    List(m);
+    std::set<std::wstring> keys;
+    for (const Item& it : recent) keys.insert(ArtKey(it));
+    art.DropIf([&](const std::wstring& key) { return !keys.count(key); });
 }
 
 void Notice(PageCtx& p) { // first: what the page takes from windows, and a choice
@@ -291,7 +286,7 @@ void ItemMenu(PageCtx& p) { // right-click on a screenshot or a recording: drawn
         if (i == kOpen) Open(p, it);
         else if (i == kShow) sys::clips::Show(it.path), p.wantClose = true;
         else if (i == kCopy) sys::clips::Copy(m.notify, it.path); // as a file: pasted into a chat or a folder
-        else if (sys::clips::Recycle(it.path)) art.erase(it.path), ++m.capEpoch; // the recycle bin has it back if it was a mistake
+        else if (sys::clips::Recycle(it.path)) ++m.capEpoch; // the recycle bin has it back if it was a mistake
         return;
     }
     bool away = (ui.In().pressed || ui.RClick(p.area)) && !Inside(box, ui.In().mouse);
@@ -340,7 +335,8 @@ float Recent(PageCtx& p, const D2D1_RECT_F& r, bool draw, bool videos) { // the 
             D2D1_POINT_2F dir = {b.right - 18, b.top + 18};
             Ui::Hit fh = over ? ui.Button(Ui::Id("cp.recent.dir", (int)i), Rect(dir.x - 12, dir.y - 12, 24, 24)) : Ui::Hit{}; // first, so the corner's press isn't the picture's
             Ui::Hit h = ui.Button(Ui::Id("cp.recent", (int)i), b);
-            ID2D1Bitmap* bmp = Thumb(ui, it);
+            bool seen = b.bottom > p.area.top && b.top < p.area.bottom; // scrolled out: not asked for until it comes into view
+            ID2D1Bitmap* bmp = seen ? Thumb(p, it) : nullptr;
             c.Fill(b, 12, t.track);
             if (bmp) c.Image(bmp, b, 12);
             if (over) c.Fill(b, 12, Color{1, 1, 1, 0.08f});
@@ -474,13 +470,13 @@ void Column(PageCtx& p, const D2D1_RECT_F& view, float& scroll, float& height, c
 
 }
 
-void ForgetCaptureArt() { art.clear(), artTried.clear(); }
+void ForgetCaptureArt() { art.Forget(); }
 
 void DrawCapture(PageCtx& p) {
     Model& m = p.m;
     const D2D1_RECT_F& a = p.area;
     if (!m.capOn) return Notice(p);
-    if (m.capEpoch != listedEpoch || m.pageVisit != listedVisit) listedEpoch = m.capEpoch, listedVisit = m.pageVisit, List(m), art.clear(), artTried.clear();
+    if (m.capEpoch != listedEpoch || m.pageVisit != listedVisit) listedEpoch = m.capEpoch, listedVisit = m.pageVisit, Relist(m);
     bool two = Width(a) >= kTwoCols && Width(a) > Height(a);
     p.ui.Block(!menuPath.empty()); // a menu up: nothing under it takes its presses
     auto main = [&](D2D1_RECT_F r) {

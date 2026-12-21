@@ -18,7 +18,7 @@ constexpr float kPillPad = 14;
 constexpr float kTile = 104, kRowH = 42; // an open stack: picture tiles, file rows
 constexpr float kNoteBarH = 50;
 constexpr int64_t kHourSecs = 3600, kDaySecs = 24 * 3600;
-constexpr size_t kPreviewText = 64 * 1024;
+constexpr size_t kPreviewText = sys::Shelf::kOpenText;
 
 constexpr size_t kWhereMax = 18; // a folder's name in a menu row, at most
 constexpr int kSmallerFormat = sys::FileJob::kJpg;
@@ -52,6 +52,13 @@ std::vector<size_t> Picked(const View& v) {
 
 bool Loose(const sys::ShelfItem& it) { // has a real file to show or copy the path of
     return std::any_of(it.files.begin(), it.files.end(), [](const sys::ShelfFile& f) { return !f.owned; });
+}
+
+bool Ours(const sys::ShelfFile& f) { return f.owned || sys::Shelf::Own(f.path); } // only the shelf has it
+
+std::wstring LongDetail(const sys::ShelfItem& it) { // the whole of a long text, not just the start the card has
+    size_t n = (size_t)(it.textBytes / sizeof(wchar_t));
+    return std::to_wstring(n) + L" characters" + (it.textCut ? L"  ·  Only the first 16 MB" : n > kPreviewText ? L"  ·  its start" : L"");
 }
 
 int MediaKind(const sys::ShelfItem& it) { // what every file of the card is, the same for all; kNoMedia when they differ
@@ -124,7 +131,7 @@ void Header(PageCtx& p, const D2D1_RECT_F& r, const sys::ShelfItem& it, bool liv
     if (h.clicked) Do(p, it.id, kPin);
     D2D1_RECT_F title = {r.left + 46, r.top + 6, pr.left - 8, r.top + 26};
     c.Text(it.Name(), title, Weight::Medium, 14, t.text);
-    std::wstring sub = Detail(it) + (it.count > 1 ? L"  ·  added " + std::to_wstring(it.count) + L" times" : L"");
+    std::wstring sub = (it.Long() ? LongDetail(it) : Detail(it)) + (it.count > 1 ? L"  ·  added " + std::to_wstring(it.count) + L" times" : L"");
     c.Text(sub, {title.left, title.bottom, title.right, title.bottom + 16}, Weight::Light, 11, t.textDim);
 }
 
@@ -164,7 +171,11 @@ void Scrolled(PageCtx& p, const D2D1_RECT_F& body, const sys::ShelfItem& it, boo
     View& v = V();
     static float codeH = 0; // code measures itself as it draws: last frame's height scrolls this one
     bool code = it.kind == K::Code;
-    const std::wstring& s = it.text.size() > kPreviewText ? it.text.substr(0, kPreviewText) : it.text;
+    const std::wstring* whole = p.m.shelf.OpenText(it.id); // a long one is read by the worker: its start until then
+    const std::wstring& from = whole && !whole->empty() ? *whole : it.text;
+    std::wstring start; // a whole one isn't copied every frame
+    if (from.size() > kPreviewText) start = from.substr(0, kPreviewText);
+    const std::wstring& s = start.empty() ? from : start;
     uint64_t key = it.id << 4 | 8;
     float h = code ? codeH : ParaHeight(s, Width(body), Weight::Regular, 13, key);
     float off = sheet::Scroll(ui, "sh.pv.scroll", v.pvScroll, body, h, live);
@@ -234,7 +245,7 @@ void Single(PageCtx& p, const D2D1_RECT_F& b, const sys::ShelfItem& it) { // one
     const sys::ShelfFile& f = it.files[0];
     float x = tile.right + 18;
     c.Text(f.name, Rect(x, b.top + 10, b.right - x, 22), Weight::Medium, 15, t.text);
-    c.Text(f.dir ? L"Folder" : f.owned ? L"Image kept by the shelf, encrypted" : L"File", Rect(x, b.top + 34, b.right - x, 16), Weight::Light, 11.5f, t.textDim);
+    c.Text(f.dir ? L"Folder" : f.owned ? L"Image kept by the shelf, encrypted" : Ours(f) ? L"File kept by the shelf" : L"File", Rect(x, b.top + 34, b.right - x, 16), Weight::Light, 11.5f, t.textDim);
     if (!f.owned) Para(c, f.path, Rect(x, b.top + 56, b.right - x, Height(b) - 56), Weight::Light, 12, t.textDim, it.id << 4 | 12);
 }
 
@@ -264,10 +275,14 @@ void StackView(PageCtx& p, const D2D1_RECT_F& b, const sys::ShelfItem& it, bool 
         }
         bool picked = v.picks[i];
         float lit = ui.Smooth(id + 1, picked ? 1.0f : 0, 16), hover = ui.Smooth(id + 2, h.hover ? 1.0f : 0, 16);
-        const Art* a = Thumb(c, p.m, it.id, i, false);
+        const Art* a = i < sys::Shelf::kThumbSlots ? Thumb(c, p.m, it.id, i, false) : nullptr; // a long stack: the first ones, the rest by icon and name
         if (grid) {
             if (a) Cover(c, a->bmp.Get(), a->brush.Get(), r, 12, v.carrySlot == (int)i ? 0.4f : 1);
             else c.Fill(r, 12, t.track);
+            if (i >= sys::Shelf::kThumbSlots) {
+                c.Icon(glyph::Image, {(r.left + r.right) / 2, (r.top + r.bottom) / 2 - 8}, 24, t.textDim);
+                c.Text(it.files[i].name, {r.left + 8, r.bottom - 26, r.right - 8, r.bottom - 8}, Weight::Regular, 10.5f, t.textDim, Align::Center);
+            }
             if (hover > 0.01f) c.Fill(r, 12, Color{1, 1, 1, 0.08f * hover});
             c.Stroke(Inset(r, 1, 1), 11, t.accent.Alpha(lit), 2.5f);
         } else {
@@ -276,7 +291,7 @@ void StackView(PageCtx& p, const D2D1_RECT_F& b, const sys::ShelfItem& it, bool 
             if (a) Cover(c, a->bmp.Get(), a->brush.Get(), ic, 4, 1, true);
             else c.Icon(it.files[i].dir ? glyph::Folder : glyph::File, {ic.left + 12, ic.top + 12}, 20, t.accentHi);
             c.Text(it.files[i].name, Rect(r.left + 74, r.top + 4, Width(r) - 84, 18), Weight::Medium, 12.5f, t.text);
-            c.Text(it.files[i].owned ? L"Kept by the shelf" : L"in " + Folder(it.files[i].path), Rect(r.left + 74, r.top + 22, Width(r) - 84, 15), Weight::Light, 11,
+            c.Text(Ours(it.files[i]) ? L"Kept by the shelf" : L"in " + Folder(it.files[i].path), Rect(r.left + 74, r.top + 22, Width(r) - 84, 15), Weight::Light, 11,
                    t.textDim);
         }
         D2D1_POINT_2F dot = grid ? D2D1_POINT_2F{r.right - 15, r.top + 15} : D2D1_POINT_2F{r.left + 20, (r.top + r.bottom) / 2};
@@ -376,11 +391,13 @@ void Do(PageCtx& p, uint64_t id, Action a, const std::vector<size_t>& picks, int
         m.shelf.Split(id, picks);
         v.picks.assign(m.shelf.Find(id) ? m.shelf.Find(id)->files.size() : 0, false);
         if (!m.shelf.Find(id)) v.preview = 0;
+        Forget(); // the rest moved up: their previews are asked for again
         Toast(v, now, L"Split off");
         break;
     case kDropPicked:
         m.shelf.DropFiles(id, picks);
         v.picks.assign(m.shelf.Find(id) ? m.shelf.Find(id)->files.size() : 0, false);
+        Forget();
         break;
     case kSendCopy: send(sys::FileJob::kCopy, 0, 0); break;
     case kSendMove: send(sys::FileJob::kMove, 0, 0); break;
@@ -398,7 +415,7 @@ void Do(PageCtx& p, uint64_t id, Action a, const std::vector<size_t>& picks, int
         int filter = v.filter;
         std::wstring query = m.shelfQuery;
         size_t n = m.shelf.ClearWhere([&](const sys::ShelfItem& x) { return x.at >= from && Matches(x, filter, query); });
-        Toast(v, now, n ? L"Cleared " + std::to_wstring(n) : L"Nothing to clear");
+        if (!n) Toast(v, now, L"Nothing to clear"); // else the undo pill says how many
         break;
     }
     }
@@ -430,9 +447,12 @@ void Menu(PageCtx& p, const D2D1_RECT_F& area) {
         if (media == J::kPicture && J::CanMake(kSmallerFormat))
             list.push_back({L"Smaller JPG, " + std::to_wstring(kSmallerSide) + L" px", kConvertTo, false, true, kSmaller + kSmallerFormat});
         if (media == J::kVideo && J::CanMake(J::kMp4)) list.push_back({L"Smaller MP4, 720p", kConvertTo, false, true, kSmaller + J::kMp4});
+        bool ours = std::any_of(it->files.begin(), it->files.end(), Ours), all = std::all_of(it->files.begin(), it->files.end(), Ours); // nothing lands beside the shelf's own copies
         cap = media == J::kDocument ? L"Every page, at 300 dpi"
-              : media == J::kPicture && it->Stack() && J::CanMake(J::kPdf) ? L"Beside the originals; PDF makes one"
-                                                                            : L"Saved beside the originals";
+              : media == J::kPicture && it->Stack() && J::CanMake(J::kPdf) ? (all ? L"Into Downloads; PDF makes one" : ours ? L"Beside them, or Downloads" : L"Beside the originals; PDF makes one")
+              : all ? L"Saved to Downloads"
+              : ours ? L"Beside the originals, or Downloads"
+                     : L"Saved beside the originals";
     } else if (it) {
         list = Entries(p.m, *it);
     } else {
@@ -556,7 +576,8 @@ void Preview(PageCtx& p, const D2D1_RECT_F& area, bool live) {
     else if (it->kind == K::Link) LinkView(p, body, *it);
     else if (it->kind == K::Color) ColorView(p, body, *it, live);
     else Scrolled(p, body, *it, live);
-    if (!p.m.shelf.Find(v.preview)) return; // split or removed from inside
+    it = p.m.shelf.Find(v.preview); // again: a split moves the cards in memory
+    if (!it) return; // split or removed from inside
     if (!it->note.empty()) c.Text(L"“" + it->note + L"”", Rect(r.left + 16, r.bottom - kBarH - 22, Width(r) - 32, 16), Weight::Light, 11, t.accentHi);
     Bar(p, Rect(r.left + 16, r.bottom - kBarH - 10, Width(r) - 32, kBarH), *it, live);
     if (live && ui.RClick(r)) v.preview = 0; // right click closes, like the sheets

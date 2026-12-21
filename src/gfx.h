@@ -48,7 +48,8 @@ bool ClockFaceThere(int face); // its family is on this pc: windows' own faces c
 
 ComPtr<IWICBitmapSource> Decode(const uint8_t* data, size_t size, UINT maxPx); // downscaled to maxPx, pbgra out
 ComPtr<IWICBitmapSource> DecodeFile(const wchar_t* path, UINT maxPx); // tries scaled jpeg decode first
-ComPtr<ID2D1Bitmap> BakeBlur(ID2D1DeviceContext* ctx, ID2D1Bitmap1* source, float sigma); // blurred copy, baked once
+constexpr float kHeavyScale = 0.25f; // what a cover's heavy blur (sigma 26 and up) is baked at: nothing finer is left in it
+ComPtr<ID2D1Bitmap> BakeBlur(ID2D1DeviceContext* ctx, ID2D1Bitmap1* source, float sigma, float scale = 1); // blurred copy, baked once; scale under 1: a smaller copy that looks the same drawn to the same rectangle
 
 }
 

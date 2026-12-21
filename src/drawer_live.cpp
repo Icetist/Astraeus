@@ -42,7 +42,7 @@ void Drawer::OnPower(const POWERBROADCAST_SETTING& s) { // laptops: plugged in, 
         bool changed = acNow >= 0 && ac != acNow; // the first notice only says how things are
         acNow = ac;
         if (ac) model.lowShown = false; // the next discharge may warn again
-        if (changed && model.powerPills && !model.quiet && !opened) {
+        if (changed && model.powerPills && !model.quiet && !opened && !model.HaloHas(Model::kLivePower)) {
             if (ac) Peek(L"Charging", pct.empty() ? L"Plugged in" : pct + L"  \u00B7  plugged in", glyph::BatteryCharging);
             else {
                 std::wstring left = Left(sys::ReadBattery(false).secsLeft);
@@ -51,7 +51,7 @@ void Drawer::OnPower(const POWERBROADCAST_SETTING& s) { // laptops: plugged in, 
         }
     } else {
         int p = (int)v;
-        if (acNow != 1 && !model.charging && !model.lowShown && p <= model.batLow && !opened) { // once per discharge, even in do not disturb; an open panel: the next percent after it closes
+        if (acNow != 1 && !model.charging && !model.lowShown && p <= model.batLow && !opened && !model.HaloHas(Model::kLivePower)) { // once per discharge, even in do not disturb; an open panel: the next percent after it closes
             model.lowShown = true;
             std::wstring left = Left(sys::ReadBattery(false).secsLeft);
             Peek(L"Battery low (" + std::to_wstring(p) + L"%)", left.empty() ? L"Plug in soon" : L"Plug in soon  \u00B7  " + left, glyph::BatteryLow);
@@ -154,6 +154,7 @@ void Drawer::ShowHud(int icon, float level, const wchar_t* title) {
     peekTitle = title;
     peekDetail.clear();
     peekLevel = level;
+    peekAct = kActNone, peekActHot = false, peekActR = {}; // the hud has no chip
     if (!showing) { // a fresh drop; while one shows, it just follows the level
         if (!EnsureDev()) return;
         island = islandLook = grow = false;
@@ -306,16 +307,53 @@ void Drawer::SyncDeskPills() {
         p->SetShared(shared);
         if (p->Create()) {
             p->onOpen = [this] { Open(); };
+            DeskPill* raw = p.get();
+            p->onTidy = [this, raw] {
+                if (!raw->Up()) trimOwed = true; // it has gone, its buffers too
+                TidyDesk();
+            };
             p->onDrag = [this] { DropEnter(); }; // a file dragged over it: down onto the shelf
             p->onEdit = [this] { DeskEdit(Model::kEditFromLong); };
             p->onLook = [this] { SyncThemeNow(); };
-            DeskPill* raw = p.get();
             p->onDodge = [this, raw](bool held) { DodgeFrom(held, raw->Window()); };
             p->Measure(m);
             p->Aside(dodging); // made while the others are aside: it starts aside too
             extraDesks.push_back(std::move(p));
         }
     }
+}
+
+void Drawer::RestDeskGpu() {
+    if (!desk) return;
+    auto idle = [](const std::unique_ptr<DeskPill>& p) { return !p || (!p->Up() && !p->Holds()); };
+    if (!idle(desk) || !std::all_of(extraDesks.begin(), extraDesks.end(), idle)) {
+        deskGpuAt = 0;
+        return;
+    }
+    auto shared = desk->Shared();
+    if (!shared || !shared->d3d) return;
+    if (opened || peeking || alarmBanner || dragging || spring.value != spring.target) { // the pill comes back as this closes: making a device then would stutter it. nor while it moves, whatever is fullscreen on another screen
+        deskGpuAt = 0;
+        return;
+    }
+    if (!deskFull) {
+        ULONGLONG now = GetTickCount64();
+        if (!deskGpuAt) deskGpuAt = now;
+        if (cfg.gpuIdleSec <= 0 || now - deskGpuAt < (ULONGLONG)cfg.gpuIdleSec * 1000) return; // looked at again each second
+    }
+    shared->Reset();
+    shared->gen++;
+    deskGpuAt = 0;
+    trimOwed = true;
+}
+
+void Drawer::TidyDesk() {
+    RestDeskGpu(); // before the trim: what the driver frees goes back with it
+    if (opened || peeking || alarmBanner || dragging || stage || studio || shotPick || shotEdit) return; // each trims as it closes
+    if (spring.value != spring.target) return; // the small pill on its way in or out: page faults now would stutter it, and it's tidied once it rests
+    if (!trimOwed) return; // nothing let go since the last one
+    trimOwed = false;
+    gfx::GiveBack();
 }
 
 void Drawer::SyncDesk() {
@@ -326,6 +364,7 @@ void Drawer::SyncDesk() {
     HMONITOR deskMon = every ? prim : mon;
     bool mainFull = every ? fullApp || FullOn(prim) : fullApp; // every screen: the main pill stays on the primary, so only that screen's game counts, not the panel's
     bool mainHide = every ? (cfg.hideFull && !model.pillFull && mainFull) || (BoardOn(prim) && !stage) : hidden;
+    deskFull = mainFull && !model.pillFull;
     bool appsLong = model.deskApps && longHeld && !(deskView && !model.LongPill()); // held over an app: back on a desktop that wears the regular pill, it lets go
     desk->Want(deskOn && (pillView || appsLong) && !mainHide && !stage && !studio && !shotPick && !shotEdit && !opened && !peeking && !alarmBanner && !dragging && (!mainFull || model.pillFull), deskMon);
     if (model.deskEveryScreen) {
@@ -343,12 +382,14 @@ void Drawer::SyncDesk() {
             p->SetOverApp(!pillViewE);
             bool appsLongE = model.deskApps && longHeld && !(deskViewE && !model.LongPill());
             bool full = FullOn(em);
+            deskFull = deskFull || (full && !model.pillFull);
             bool hide = (cfg.hideFull && !model.pillFull && full) || (BoardOn(em) && !stage) || editing;
             p->Want(deskOn && (pillViewE || appsLongE) && !hide && !stage && !studio && !shotPick && !shotEdit && !opened && !peeking && !alarmBanner && !dragging && (!full || model.pillFull), em);
         }
     } else if (!extraDesks.empty()) {
         extraDesks.clear();
     }
+    RestDeskGpu();
 }
 
 void Drawer::DeskEdit(int from) {
@@ -388,15 +429,17 @@ void Drawer::DeskFrame() {
         deskFadeAt = at;
     }
     Theme shell = Shell();
-    if (desk && desk->Needs()) {
-        desk->Frame(shell);
-        if (fading) desk->Refresh();
-    }
-    for (auto& d : extraDesks) {
-        if (!d || !d->Needs()) continue;
-        d->Frame(shell);
-        if (fading) d->Refresh();
-    }
+    bool first = true;
+    auto draw = [&](DeskPill* p) {
+        if (!p || !p->Needs()) return;
+        bool due = first || p->Ready(); // the first is the one DeskWait paced; the rest only when their own screen is, or presenting would wait on it
+        first = false;
+        if (!due) return;
+        p->Frame(shell);
+        if (fading) p->Refresh();
+    };
+    draw(desk.get());
+    for (auto& d : extraDesks) draw(d.get());
 }
 
 bool Drawer::BoardNeeds() const {

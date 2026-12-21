@@ -28,7 +28,7 @@
 #include "accent.h"
 #include "alarms.h"
 #include "gamelog.h"
-#include "sys_clip.h"
+#include "clipkeeper.h"
 #include "sys_rec.h"
 #include "sys_phrase.h"
 #include "sys_inuse.h"
@@ -61,16 +61,16 @@ enum : UINT { // posted to ui thread by services/worker
     WM_APP_PING, // a host answered, or didn't
     WM_APP_FEEDS, // a widget's feed has something new
     WM_APP_GAMES, // the games library was read again
-    WM_APP_GAME, // a game session began (wparam GameLog::kStarted) or ended (kEnded)
+    WM_APP_GAME, // a game session began (wparam GameLog::kStarted) or ended (kEnded), or a program is to be asked about (kAsk)
     WM_APP_GAMEPICK, // the games page asked for a program to add: the file picker opens after the frame
-    WM_APP_CLIP, // a clip: wparam 2 being saved (no lparam), 1 written, 0 not, lparam then a new std::wstring* with its path or why not
+    WM_APP_CLIP, // a clip, or the recorder: wparam a ClipNews, which says what lparam is
     WM_APP_CLIPS, // the games page's clip pictures or list came in off the ui thread
-    WM_APP_PHRASE, // the clip phrase was heard
+    WM_APP_PHRASE, // the clip phrase was heard: wparam the milliseconds since it began
     WM_APP_INUSE, // an app started or stopped using the microphone or camera
     WM_APP_DOWNLOADS, // a download grew (wparam 0) or finished (1)
     WM_APP_FILEJOB, // the shelf's copy, move, zip or convert moved on, or finished
     WM_APP_CAPKEY, // a capture key: wparam 0 the screenshot's, 1 the recording's, sys::keys::kPicked with lparam the combo picked
-    WM_APP_STUDIOSAVED, // a clip studio save finished after the studio was left: wparam 1 saved, 0 not; lparam a new std::wstring* with what to say
+    WM_APP_STUDIOSAVED, // a clip studio save finished after the studio was left: wparam 1 saved, 0 not, 2 a small copy made, 3 one that failed; lparam a new std::wstring* with what to say, for 2 the file
     WM_APP_SHOTTEXT, // a screenshot's words were read: lparam a new std::wstring*, empty when there were none
     WM_APP_SCROLLSHOT, // a scrolling capture finished: wparam 1 the screen could be read
 };
@@ -129,6 +129,7 @@ public:
     void ToggleMute();
     void SetMic(float v);
     void ToggleMic();
+    bool StepVol(float by); // the output playing now, from where it is; false: there's none
     void SetBright(float v);
     void SetAwake(bool on);
     void SetLook(int look); // appearance: 0 dark, 1 light, 2 glass, 3 custom, 4 halobar's; persisted
@@ -334,7 +335,16 @@ public:
         bool operator==(const Halo&) const = default;
     } halo;
     int customBg = 0x121826; // custom look: the panel background, 0xRRGGBB
-    int lyricOffsetMs = 0; // fullscreen lyrics nudged later (+) or earlier (-), [ and ] change it
+    int lyricOffsetMs = 0; // lyrics drawn later (+) or earlier (-): the song's own nudge and the output's, together
+    int songOffsetMs = 0; // this song's own, [ and ] in fullscreen, kept with its lyrics
+    int outDelayMs = 0; // this output's: wireless headphones play late. the visualizer waits as long
+    int outTurn = 0; // bumps as the default output changes
+    static constexpr int kSongOffsetMax = 3000, kOutDelayMax = 1000;
+    void SetSongOffset(int ms);
+    void SetOutDelay(int ms); // for the output playing now, kept for the next time it's used
+    void SyncOut(); // cheap: the default output may have changed, its delay, level and meter come with it
+    enum OutKind { kOutUnknown, kOutWired, kOutSpeaker, kOutPhones }; // the last two are bluetooth
+    int OutWireless(); // which of them it is; looked up once an output
     int glassBlur = 100; // glass: 0 clear .. 100 fully frosted
     struct ThemeSet { int look, accentMode, accentHex, customBg, glassBlur, bgOpacity, glassTint; };
     int appsTheme = 0; // a whole theme of its own while an app is under the panel
@@ -365,7 +375,7 @@ public:
     bool passFocus = false, passShow = false, passWrong = false; // the wi-fi password field: taking keystrokes, shown in clear, last try failed
     std::string passFor; // raw ssid of the network being joined
     std::wstring passEdit; // what's typed so far, wiped once used
-    bool Typing() const { return hexFocus || passFocus || cityFocus || faceKeys || faceSearch || setSearch || nameFor >= 0 || field != kFieldNone || shelfField != kShelfNone; } // the panel holds the keyboard
+    bool Typing() const { return hexFocus || passFocus || cityFocus || faceKeys || faceSearch || setSearch || joinPicking || nameFor >= 0 || field != kFieldNone || shelfField != kShelfNone; } // the panel holds the keyboard
     void AskPass(const sys::WifiNet& n); // a new secured network: type its password in the panel
     void SubmitPass();
     void CancelPass();
@@ -374,6 +384,9 @@ public:
     int notifyPills = 0; // 1: windows notifications also drop as a pill
     int quiet = 0; // do not disturb: no notification pills; shared with halobar through the same value
     bool haloPills = false; // halobar runs with its pills on: it stays quiet while we're up, so we show them
+    enum LivePill { kLiveMeet = 1, kLiveInUse = 2, kLiveDownload = 4, kLivePower = 8 };
+    int haloLive = 0; // the live pills halobar shows itself: they don't drop here too
+    bool HaloHas(LivePill p) const { return (haloLive & p) != 0; }
     bool haloKeeps = false; // halobar runs with its pills kept to itself: none drop here, ours included
     int fullLyrics = 1; // the fullscreen player shows synced lyrics beside the cover (on by default)
     int mediaLyrics = 0; // the media page shows them too, beside the song (off by default)
@@ -384,6 +397,13 @@ public:
     sys::cal::Calendars cals; // the user's own calendars from their private links, shared with halobar
     bool calAgenda = false, calLinks = false; // the sheet shows the picked day's events / the connected calendars, in the month's place
     bool calWaiting = false; // "connect" was pressed: the next calendar link copied anywhere is taken
+    std::vector<sys::cal::Event> TodayNext(size_t most) const; // what's on now and later today, timed events only
+    std::wstring CalSig() const; // what a calendar on show draws, as one string to compare
+    int joinKey = 0; // the shortcut into the current or next call, a stage-prefs combo; none until one is picked
+    bool joinPicking = false, joinKeyClash = false; // the calendars' list waits for it; another app holds it
+    void PickJoinKey(bool on); // the old one is let go meanwhile, so it can be pressed again
+    void SetJoinKey(int combo);
+    void JoinCall(); // the shortcut: from 10 minutes before a call until its end, else it says there's none
     void StartCalWait(bool google);
     void StopCalWait();
     bool OnClipboard(); // true when a calendar link was taken
@@ -445,7 +465,9 @@ public:
     int cueAlways = 1; // and even where it can
     int gameSort = GameLog::kByName; // the games list: by name, last played, most played
     // clips: only the game's window is recorded, into a temp file, while a game is played and this is on
-    static constexpr int kClipHotId = 0x5300, kClipPauseId = 0x5301, kClipLongId = 0x5302; // the save, pause and long clip shortcuts' ids, held only while recording
+    static constexpr int kClipHotId = 0x5300, kClipPauseId = 0x5301, kClipLongId = 0x5302; // the save, pause and long clip shortcuts' ids, held while a game is played that's to be recorded
+    static constexpr int kClipKeyIds[] = {kClipHotId, kClipPauseId, kClipLongId};
+    static constexpr int kPhraseRoomSecs = 3; // kept past the length when the phrase is on: its clip reaches back to before the words
     static constexpr int kLongSecs = 120; // what the long clip shortcut keeps
     static constexpr int kClipAfters[] = {0, 5, 10}; // seconds still recorded after the key: the moment, and what came of it
     static constexpr int kClipHeights[] = {0, 1440, 1080, 720}; // 0: the game's own size
@@ -456,6 +478,11 @@ public:
     int clipOn = 0, clipSecs = 30, clipQuality = 1, clipAudio = 1, clipCursor = 0, clipFps = 60, clipHeight = 0, clipMic = 0;
     int clipKeyPause = 0, clipKeyLong = 0; // none until one is picked
     int clipAfter = 0;
+    std::wstring clipMicId, clipMicName; // the microphone mixed in: empty, the one windows uses for voice chat; else this one, and its name to show
+    int clipFull = 0; // always full quality: the recorder never eases off when the pc is full, whatever the game feels
+    int clipMark = 1; // a save while a game has the screen: 1 a small mark over it and the sound, 0 only the sound
+    int clipShareMb = 10; // the most a clip copied from the studio may weigh, megabytes; 0: as it is
+    int clipStudioPlay = 0; // the studio plays by itself: a clip's last seconds as it opens, and a trim's end once it's let go. 0: only when asked
     int ClipKeep() const { return (clipKeyLong & 0xFF) ? (std::max)(clipSecs, kLongSecs) : clipSecs; } // what's kept: the long clip's two minutes only once its key is set
     int clipKeyWhich = 0; // a page waits for a key: 1 save, 2 pause, 3 long clip, 4 the pill away
     static constexpr int kAwayPick = 4;
@@ -466,8 +493,9 @@ public:
     std::wstring clipRenaming; // the clip whose new name is being typed
     int clipsEpoch = 0; // goes up when a clip is saved, trimmed, renamed or deleted: the page lists them again
     int clipKey = 0x200 | VK_F9; // alt + f9: a stage-prefs combo
-    bool clipKeyClash = false; // a clip key is held by another app
-    std::unique_ptr<sys::clip::Recorder> clip;
+    int clipKeyClash = 0; // the clip keys that couldn't be held, a bit each in kClipKeyIds' order
+    std::wstring ClipKeysTaken() const; // those in words: "Alt + F9 (save)"
+    ClipKeeper clip; // the game's recorder, kept going; false while there is none
     // capture: screenshots and screen recording, from their own page
     int capOn = 0; // the keys were handed over: asked once, on the page
     int capKeyShot = VK_SNAPSHOT, capKeyRec = 0x800 | 0x400 | 'R'; // printscreen; win + shift + r
@@ -486,8 +514,11 @@ public:
     std::unique_ptr<sys::rec::Recorder> recorder; // recording now
     std::wstring recPath, recWhy; // the file being written; why the last one couldn't start
     static std::wstring ShotFolder(); // Pictures\Screenshots, as windows has it
-    std::wstring clipWhy, lastClip; // why recording couldn't start; the newest clip saved
-    ULONGLONG clipSavedAt = 0; // when the newest clip was kept: the long pill says so for a moment
+    std::wstring lastClip; // the newest clip saved
+    std::wstring clipNot; // why the newest clip couldn't be had: the games page says it, where no pill comes
+    ULONGLONG clipNotAt = 0;
+    ULONGLONG clipSavedAt = 0; // when the newest clip was safe on the disk: the long pill says so for a moment
+    std::wstring clipRoot; // the clips folder, looked up as a game starts: the key press asks nothing of the disk
     int clipsSaving = 0; // clips being written now: the games page shows a card for them until they're done
     void ClipSync(); // once a second and after a change: recording follows the switch, the session and the game's window
     int clipVoice = 0; // a spoken phrase saves a clip too
@@ -495,10 +526,13 @@ public:
     std::unique_ptr<sys::phrase::Listener> phrase; // listening only while a game records and the phrase is on
     void PhraseSync();
     std::wstring PhraseWhy() const { return phrase ? phrase->Why() : L""; }
-    void ClipSave(bool longer = false);
+    void ClipSave(bool longer = false, int leadMs = 0); // leadMs: how long ago it was asked for, kept on top of the length
     void ClipKeys(bool on);
+    bool clipKeysOn = false; // held: a game is played that's to be recorded, or its last stretch can still be saved
+    void ClipNothing(std::wstring why = {}); // a clip key was pressed and there's nothing for it: says why
     std::wstring ClipFolder() const; // videos\astraeus
     void OnGame(int event); // a session began or ended: do not disturb follows it
+    void NotAGame(const std::wstring& id); // its pill said it's no game: what was recorded of it goes, and it's never recorded again
     std::vector<int> faceOn; // the widgets on the widgets page, in order
     std::map<int, int> faceSize; // each one's size there if it was ever chosen: 0 small, 1 wide, 2 large
     void SetFaceSize(int kind, int size);
@@ -522,6 +556,7 @@ public:
     std::vector<int> pages; // the rail's pages top to bottom, never empty
     int SlotOf(int id) const; // its place on the rail, -1 hidden
     bool HasPage(int id) const { return SlotOf(id) >= 0; }
+    bool GamesOn() const { return clipOn != 0 && HasPage(kPgGames); } // games are watched and recorded only while their page is on the rail: its switch can't be seen without it
     int PageAt(int slot) const { return pages[(size_t)(std::clamp)(slot, 0, (int)pages.size() - 1)]; } // past either end: the end
     int OpenPage() const; // the last or the picked page, or the first shown when that one is hidden
     void SetPages(const std::vector<int>& order); // persisted by name; an empty list is refused
@@ -579,6 +614,7 @@ public:
     int stageVinylGlow = 0; // the sung line lit softly from behind in the album's color; off until it's asked for
     int stageVinylClassic = 0; // vinyl's words as the full player shows them, a scrolling column beside the record, not the one sung line; off until it's asked for
     static constexpr int kClockFaces = 6;
+    int stageAwake = 1; // the screen stays on while the fullscreen player has a song's lyrics up
     int stageClockFace = 0; // the fullscreen clock's type: 0 the panel's own, then thin, bold, rounded, serif, narrow
     static constexpr int kVinylSpeedDef = 50, kLyricDef = 100, kVizGainDef = 100, kVizAlphaDef = 60, kRimGlowDef = 100; // what the editor's sliders start at, and reset to
     int stageLyrBtn = 1, stageEditBtn = 1; // the fullscreen player's corner: wrong lyrics, and its editor
@@ -635,8 +671,11 @@ public:
     float faceAreaW = 0, faceAreaH = 0, tileAreaW = 0, tileAreaH = 0; // the room they have on their pages: their editors show them at just this size
     int deskEdge = 0, deskPos = 500, deskLen = 560, deskThick = 30, deskGap = 10, deskFloat = 1, deskFill = 0; // its edge, place along it in thousandths, size, gap, stuck or floating, body
     int deskApps = 0; // it also stands in for the small pill over maximized apps, on the same rules
-    enum DeskItem { kDClock = 20, kDDate, kDVolume, kDWifi, kDMusic, kDTimer, kDCover, kDBars, kDScore, kDLyrics, kDRecord, kDBtBattery }; // beyond the widgets above; new ones go last
+    enum DeskItem { kDClock = 20, kDDate, kDVolume, kDWifi, kDMusic, kDTimer, kDCover, kDBars, kDScore, kDLyrics, kDRecord, kDBtBattery, kDNext }; // beyond the widgets above; new ones go last
     bool PillLyrics() const; // the long pill shows the sung line somewhere: the song's lyrics are looked up for it
+    int deskNextHide = 0; // the long pill's next event without its title
+    static constexpr int kNextLeadSec = 3600; // it shows from this long before
+    bool OnLong(int kind) const; // the long pill shows this item somewhere
     double LyricWait() const; // seconds until its line changes; -1: nothing coming while it plays
     int scoreAt = 0; // the long pill's score: which of the followed leagues' games it shows; the wheel over it steps on
     struct ScoreSeen { bool live = false; double end = 0; }; // a game seen on, and when it was seen to finish
@@ -714,6 +753,14 @@ public:
 private:
     bool panelLive = false, panelProcs = false, panelPing = false; // what the open panel asked for; the dashboard adds its own
     void ApplyLive();
+    void HoldJoinKey();
+    HWND joinWnd = nullptr; // hears the shortcut; only there while one is set
+    ULONGLONG calSynced = 0;
+    void SyncCals(); // the calendars kept fresh while something on show reads them, whether or not reminders are on
+    long long planAt = 0, planTurns = 0; // the calendar widgets' day: when it was read, and when it next changes
+    uint64_t planEpoch = 0;
+    size_t planTodos = 0;
+    void SyncPlan(bool now = false);
     void LoadBoard(); // the dashboard's switch, screen and tiles
     void Worker();
 
@@ -742,4 +789,9 @@ private:
     void SyncNotify(); // watcher on exactly while PillsWanted
     bool haloRuns = false; // a halobar window exists
     bool watching = false; // the watcher was last asked to run
+    struct Lag; // the last moments of music, for an output that plays late; none while there's no delay
+    std::unique_ptr<Lag> lag;
+    std::wstring lagOut; // the output its delay was read for
+    bool lagKept = false; // some output has a delay saved
+    int outKind = kOutUnknown;
 };

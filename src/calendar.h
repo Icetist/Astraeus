@@ -17,6 +17,19 @@ struct Event {
     std::wstring link; // a meeting to join: teams, zoom, meet and the like, found in the event; empty for anything else
 };
 
+constexpr int kJoinLead = 10 * 60; // seconds: a call can be joined from this long before it starts, until it ends
+int64_t EndOf(const Event& e); // one with no length still counts for a few minutes
+uint64_t Epoch(); // goes up as events are fetched, added or taken off: what was read before may be out of date
+std::wstring TimeText(int64_t unix); // "3:30 PM" or "15:30", as this pc tells time
+
+struct Next { // what's on now, or coming within a day
+    bool any = false, on = false, open = false; // on: it has started; open: from kJoinLead before until its end
+    Event ev;
+    int64_t turns = 0; // when any of this, or its countdown, next changes
+    bool CanJoin() const { return open && !ev.link.empty(); }
+};
+std::wstring Countdown(const Next& n, int64_t now); // "In 12 min", "In 2 h 5 min", "Now"
+
 struct Link {
     std::wstring url, name; // name: which service it came from, for the list of connected calendars
 };
@@ -39,6 +52,8 @@ public:
     std::vector<Event> Day(int y, int m, int d) const; // that local day's events, all-day first, then by start
     bool HasEvents(int y, int m, int d) const;
     std::vector<Event> Upcoming(int64_t from, int64_t to) const; // timed events starting in [from, to), soonest first
+    Next NextUp(int64_t now) const; // the one on now, until another is about to start; none on: the soonest
+    bool Call(int64_t now, Event& out) const; // the call to join right now; false: none
     bool Add(const std::wstring& url, HWND notify, UINT msg); // a link the user copied: saved, encrypted, and fetched
     void Remove(size_t i, HWND notify, UINT msg);
     static bool LooksLikeCalendar(const std::wstring& text, std::wstring* url = nullptr); // a calendar link, cleaned up

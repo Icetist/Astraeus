@@ -8,6 +8,7 @@
 #include <map>
 #include <thread>
 
+#include "duration.h"
 #include "feeds.h"
 #include "glyphs.h"
 #include "sys_sound.h"
@@ -139,8 +140,10 @@ std::wstring Offset(const std::wstring& city) {
 }
 
 double TimerLength() {
-    double m = _wtof(feeds::Setting("timer.min").c_str());
-    return (m > 0 ? m : kDefaultTimerMin) * 60;
+    const std::wstring typed = feeds::Setting("timer.min");
+    if (int seconds = duration::Parse(typed)) return seconds; // 20 is minutes, as it always was; 2.5, 1h 30m, 90s and 1:30 too
+    double m = _wtof(typed.c_str()); // saved before and not read above, "25 min." say: still the minutes it starts with
+    return (std::min)((m > 0 ? m : kDefaultTimerMin) * 60, (double)duration::kMaxSec);
 }
 
 bool TimerRunning() { return timerEnd > 0; }

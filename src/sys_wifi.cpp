@@ -85,7 +85,10 @@ struct Wifi::Impl {
             return false;
         }
         PWLAN_INTERFACE_INFO_LIST list = nullptr;
-        if (WlanEnumInterfaces(h, nullptr, &list) != ERROR_SUCCESS || !list || list->dwNumberOfItems == 0) {
+        if (const DWORD rc = WlanEnumInterfaces(h, nullptr, &list); rc != ERROR_SUCCESS || !list || list->dwNumberOfItems == 0) {
+            wchar_t line[64];
+            swprintf_s(line, L"no interface: %lu", rc);
+            Log(line);
             if (list) WlanFreeMemory(list);
             state = WifiState::NoAdapter;
             return false;
@@ -199,7 +202,13 @@ struct Wifi::Impl {
             nets.clear();
             return;
         }
-        if (rc != ERROR_SUCCESS || !list) return;
+        if (rc != ERROR_SUCCESS || !list) { // the list stays as it was: say why, or nobody can tell
+            wchar_t line[64];
+            swprintf_s(line, L"network list failed: %lu", rc);
+            Log(line);
+            if (list) WlanFreeMemory(list);
+            return;
+        }
         state = WifiState::Ok;
         std::map<std::string, WifiNet> merged; // a network shows once per profile plus once raw, fold them
         for (DWORD i = 0; i < list->dwNumberOfItems; ++i) {
@@ -244,7 +253,10 @@ void Wifi::Open(HWND hwnd, UINT msg) {
             try {
                 if (p->Start()) {
                     p->ready = true;
-                    if (WlanScan(p->h, &p->iface, nullptr, nullptr, nullptr) != ERROR_SUCCESS) p->scanning = false;
+                    if (const DWORD rc = WlanScan(p->h, &p->iface, nullptr, nullptr, nullptr); rc != ERROR_SUCCESS) {
+                        p->scanning = false;
+                        if (rc == ERROR_ACCESS_DENIED) p->state = WifiState::Denied; // location is off: say so instead of an empty list
+                    }
                 } else {
                     p->scanning = false;
                 }

@@ -180,7 +180,7 @@ void DrawWifi(PageCtx& p, float k) {
     Frame frame = Begin(p, k, false);
     bool tall = frame.tall;
 
-    bool on = m.radios.WifiOn();
+    const bool on = m.radios.WifiOn() || m.net.wifiLink; // on wi-fi is on, whatever the radio list says
     bool usable = on && m.wifiState == sys::WifiState::Ok;
     bool scanning = usable && m.wifiScan;
     const sys::WifiNet* cur = nullptr;
@@ -311,9 +311,10 @@ void DrawWifi(PageCtx& p, float k) {
     if (joining) {
         acted = Password(p, {bx, bb - 112, bx + 330, bb - 12}, *joining) || acted;
     } else {
-    c.TextSp(cur ? L"CONNECTED" : L"WI-FI", Rect(bx, bb - 110, 200, 12), Weight::Medium, 9, t.textLow, 1.4f);
-    c.Text(!on ? L"Turned off" : cur ? cur->ssid : L"Not connected", Rect(bx, bb - 96, tall ? Width(s) - 48 : 230, 26), Weight::Semi, 19, t.text);
-    std::wstring line = !on ? L"Switch it on to see networks" : !cur ? L"Pick a network on the waves" : cur->pending ? L"Disconnecting…" : Details(*cur);
+    const bool unlisted = !cur && m.net.wifiLink; // connected, though windows keeps the list to itself
+    c.TextSp(cur || unlisted ? L"CONNECTED" : L"WI-FI", Rect(bx, bb - 110, 200, 12), Weight::Medium, 9, t.textLow, 1.4f);
+    c.Text(!on ? L"Turned off" : cur ? cur->ssid : unlisted ? (m.net.ssid.empty() ? std::wstring(L"Wi-Fi") : m.net.ssid) : L"Not connected", Rect(bx, bb - 96, tall ? Width(s) - 48 : 230, 26), Weight::Semi, 19, t.text);
+    std::wstring line = !on ? L"Switch it on to see networks" : unlisted ? L"Online" : !cur ? L"Pick a network on the waves" : cur->pending ? L"Disconnecting…" : Details(*cur);
     c.Text(line, Rect(bx, bb - 68, tall ? Width(s) - 48 : 240, 18), Weight::Medium, 11.5f, cur ? t.accentHi : t.textDim);
     if (cur && sheet::Act(ui, t, Ui::Id("wifi.off"), Rect(bx, bb - 44, 100, 28), L"Disconnect", false, cur->pending, true)) {
         Act(p, *cur);

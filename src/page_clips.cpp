@@ -16,6 +16,7 @@
 #include <thread>
 
 #include "glyphs.h"
+#include "mem.h"
 #include "page_sheet.h"
 #include "sys_clips.h"
 
@@ -33,7 +34,10 @@ constexpr size_t kNewest = 30, kPerGame = 500;
 constexpr float kArrow = 28; // the newest clips' paging arrows
 constexpr double kSavePulse = 4; // a saving card's breathing, radians a second
 constexpr UINT kThumbPx = 256, kFrameW = 960;
-constexpr double kThumbAt = 1.0; // a card's own picture: a second in, past any black first frame
+constexpr double kThumbAt = 1.0; // a card's picture when windows can't say how long the clip is: a second in, past any black first frame
+constexpr double kThumbTail = 3.0; // a card's picture: the keyframe this long before the end, where a clip's moment is
+constexpr size_t kThumbCap[] = {192, 64, 48}; // cards' pictures kept, by mem::Level; past it the ones unseen longest go
+constexpr ULONGLONG kOnScreenMs = 1000; // drawn this lately, a picture stays: it would only be asked for again
 constexpr float kHoldSec = 0.9f; // binning a clip: held
 constexpr double kMinKeep = 1.0; // a trim keeps at least this
 const Color kBlack = Color::Rgb(0x101014); // behind a picture that doesn't fill its box
@@ -44,6 +48,7 @@ struct Shared { // what the worker hands back; read and written under mu
     int listVersion = 0; // goes up with every list stored
     std::map<std::wstring, clips::Picture> thumbs;
     std::set<std::wstring> asked;
+    int artRun = 0; // goes up as the device goes: a picture asked for before that is nobody's
     clips::Picture frame;
     std::wstring frameFor, frameWantFor;
     double frameAt = -1, frameWant = -1;
@@ -60,7 +65,11 @@ std::shared_ptr<Shared> shared = std::make_shared<Shared>();
 std::map<std::wstring, int> listedAt; // the clips epoch each list was asked at
 std::map<std::wstring, std::vector<clips::Clip>> lists; // the page's copy, taken only when the worker stored a new one
 int listsSeen = -1;
-std::map<std::wstring, ComPtr<ID2D1Bitmap>> bitmaps; // made from the worker's pictures, on this device
+struct CardArt {
+    ComPtr<ID2D1Bitmap> bmp; // null: none to be had
+    ULONGLONG drawn = 0;
+};
+std::map<std::wstring, CardArt> bitmaps; // made from the worker's pictures, on this device, by ArtKey
 std::map<std::wstring, int> missedAt; // no picture could be had: the clips epoch then
 
 
@@ -71,10 +80,11 @@ float scroll = 0;
 size_t rowStart = 0; // the first of the newest clips shown in the row
 
 
-void Run(HWND notify, std::function<void(Shared&)> job) { // one worker: jobs in turn, then it ends. never called with mu held
+void Run(HWND notify, std::function<void(Shared&)> job, bool first = false) { // one worker: jobs in turn, then it ends. first: ahead of those waiting. never called with mu held
     std::lock_guard<std::mutex> lock(shared->mu);
     shared->notify = notify;
-    shared->jobs.push_back(std::move(job));
+    if (first) shared->jobs.push_front(std::move(job));
+    else shared->jobs.push_back(std::move(job));
     if (shared->running) return;
     shared->running = true;
     std::thread([s = shared] {
@@ -113,7 +123,7 @@ const std::vector<clips::Clip>& List(Model& m, const std::wstring& game) { // as
             std::lock_guard<std::mutex> lock(s.mu);
             s.lists[game] = std::move(got);
             ++s.listVersion;
-        });
+        }, true); // the cards before their pictures
     }
     return lists[game];
 }
@@ -126,39 +136,78 @@ ID2D1Bitmap* Bitmap(Canvas& c, const clips::Picture& pic) {
     return bmp.Detach();
 }
 
-ID2D1Bitmap* Thumb(Model& m, Canvas& c, const std::wstring& path) {
-    auto it = bitmaps.find(path);
+std::wstring ArtKey(const clips::Clip& clip) { return clip.path + L"|" + std::to_wstring(clip.when) + L"|" + std::to_wstring(clip.bytes); } // a clip saved over is another picture
+
+void DropUnseen(ULONGLONG now) { // a long list scrolled through: the cards passed longest ago are asked for again if they come back
+    const size_t cap = kThumbCap[mem::Now()];
+    size_t held = (size_t)std::count_if(bitmaps.begin(), bitmaps.end(), [](const auto& b) { return b.second.bmp != nullptr; }); // a miss holds no pixels: it stays known
+    for (; held > cap; --held) {
+        auto old = bitmaps.end();
+        for (auto it = bitmaps.begin(); it != bitmaps.end(); ++it)
+            if (it->second.bmp && (old == bitmaps.end() || it->second.drawn < old->second.drawn)) old = it;
+        if (old == bitmaps.end() || now - old->second.drawn < kOnScreenMs) return;
+        {
+            std::lock_guard<std::mutex> lock(shared->mu);
+            shared->asked.erase(old->first);
+            shared->thumbs.erase(old->first);
+        }
+        bitmaps.erase(old);
+    }
+}
+
+ID2D1Bitmap* Thumb(Model& m, Canvas& c, const clips::Clip& clip) {
+    const ULONGLONG now = GetTickCount64();
+    const std::wstring key = ArtKey(clip), path = clip.path;
+    const double secs = clip.secs;
+    auto it = bitmaps.find(key);
     if (it != bitmaps.end()) {
-        auto miss = missedAt.find(path);
-        if (it->second || miss == missedAt.end() || miss->second == m.clipsEpoch) return it->second.Get();
+        it->second.drawn = now;
+        auto miss = missedAt.find(key);
+        if (it->second.bmp || miss == missedAt.end() || miss->second == m.clipsEpoch) return it->second.bmp.Get();
         bitmaps.erase(it); // none last time, and the folder has changed since: it may have finished being written
         missedAt.erase(miss);
         std::lock_guard<std::mutex> lock(shared->mu);
-        shared->asked.erase(path);
+        shared->asked.erase(key);
     }
     clips::Picture pic;
     bool ask = false, got = false;
+    int run = 0;
     {
         std::lock_guard<std::mutex> lock(shared->mu);
-        auto t = shared->thumbs.find(path);
+        run = shared->artRun;
+        auto t = shared->thumbs.find(key);
         if (t != shared->thumbs.end()) pic = std::move(t->second), shared->thumbs.erase(t), got = true;
-        else ask = shared->asked.insert(path).second; // false: asked already, not back yet
+        else ask = shared->asked.insert(key).second; // false: asked already, not back yet
     }
     if (!got && !ask) return nullptr;
     if (ask) {
-        Run(m.notify, [path](Shared& s) {
+        Run(m.notify, [key, path, secs, run](Shared& s) {
+            {
+                std::lock_guard<std::mutex> lock(s.mu);
+                if (s.artRun != run) return; // the page closed before its turn came
+            }
+            clips::Behind behind; // a game or the page comes first
             clips::Picture got;
-            if (!clips::Thumb(path, kThumbPx, got)) clips::Frame(path, kThumbAt, kThumbPx, got); // windows has no thumbnail yet (a new clip, or no maker for it): a frame of our own
+            const double tail = secs > 0 ? secs : clips::Length(path); // windows' length, or the file's own when windows hasn't read it yet
+            if (!clips::KeyFrame(path, tail > kThumbTail ? tail - kThumbTail : (std::min)(kThumbAt, tail / 2), kThumbPx, got)) { // one keyframe decoded: no walk to the exact picture
+                OutputDebugStringW(L"clips page: a card's keyframe couldn't be read, windows' thumbnail instead\n");
+                if (!clips::Thumb(path, kThumbPx, got)) clips::Frame(path, kThumbAt, kThumbPx, got);
+            }
             std::lock_guard<std::mutex> lock(s.mu);
-            s.thumbs[path] = std::move(got); // empty when neither worked: the card shows a plain face
+            if (s.artRun == run) s.thumbs[key] = std::move(got); // empty when nothing worked: the card shows a plain face
         });
         return nullptr;
     }
     ComPtr<ID2D1Bitmap> bmp;
     bmp.Attach(Bitmap(c, pic));
-    bitmaps[path] = bmp; // a picture, or none to be had (null): asked again only once the folder changes
-    if (!bmp) missedAt[path] = m.clipsEpoch;
-    return bmp.Get();
+    const std::wstring older = path + L"|";
+    for (auto b = bitmaps.begin(); b != bitmaps.end();) // the same clip before it was saved over: its picture is old
+        if (b->first.compare(0, older.size(), older) == 0 && b->first != key) missedAt.erase(b->first), b = bitmaps.erase(b);
+        else ++b;
+    bitmaps[key] = {bmp, now}; // a picture, or none to be had (null): asked again only once the folder changes
+    if (!bmp) missedAt[key] = m.clipsEpoch;
+    else DropUnseen(now);
+    return bmp.Get(); // drawn just now: it's never the one that went
 }
 
 void Fit(Canvas& c, ID2D1Bitmap* bmp, const D2D1_RECT_F& r, float radius) { // the whole picture, centred on dark: a clip is never stretched
@@ -197,7 +246,7 @@ bool Card(PageCtx& p, const clips::Clip& clip, const D2D1_RECT_F& r, int i, bool
     float hv = ui.Smooth(id, h.hover ? 1.0f : 0, w::kRowFade);
     c.Fill(Inset(r, -4, -4), kCardR + 2, t.text.Alpha(0.05f * hv));
     D2D1_RECT_F pic = Rect(r.left, r.top, Width(r), kThumbH);
-    Fit(c, Thumb(p.m, c, clip.path), pic, kCardR);
+    Fit(c, Thumb(p.m, c, clip), pic, kCardR);
     if (clip.secs > 0) {
         std::wstring len = Clock(clip.secs);
         float lw = c.Measure(len, Weight::Medium, 10.5f) + 12;
@@ -284,6 +333,8 @@ void ForgetClipArt() { // the device is going: its pictures go, and each is aske
     missedAt.clear();
     std::lock_guard<std::mutex> lock(shared->mu);
     shared->asked.clear();
+    shared->thumbs.clear();
+    ++shared->artRun; // and those still to be made aren't: they'd sit here until the page is opened again
 }
 
 void OpenRecordings(const std::wstring& game) { viewGame = game, view = kGame, scroll = 0; }

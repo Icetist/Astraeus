@@ -2,17 +2,21 @@
 
 #include <d2d1_1helper.h>
 #include <shellscalingapi.h>
+#include <wtsapi32.h>
 #include <algorithm>
 #include <cmath>
 
 #include "anim.h"
 #include "glyphs.h"
+#include "mem.h"
+#include "page_sheet.h"
 #include "pages.h"
 
 namespace {
 
 constexpr wchar_t kClass[] = L"AstraeusStage";
 constexpr float kPi = 3.14159265f;
+constexpr UINT64 kTexMem[] = {32ull << 20, 24ull << 20, 16ull << 20}; // d2d's own cache at most, by mem::Level
 constexpr float kStageArtSigma = 6; // the album art background at 1024 px: softened, the cover clearly itself
 constexpr float kStageArtGlass = 0.6f; // glass keeps some of the desktop showing through it
 constexpr float kStageArtWash = 0.32f, kStageArtWashLight = 0.30f; // over the art: enough for white or dark type to read
@@ -34,6 +38,17 @@ constexpr float kWordsAt = 0.42f; // the lyrics half: the sung line rests a litt
 constexpr float kWordsW = 0.64f; // and the words take this much of the screen's width
 constexpr float kSwapSec = 0.45f; // the pair trading halves dips through dark this long
 constexpr double kHintSec = 1.6; // a key's word stays this long, then fades
+constexpr double kHintIn = 0.15; // and comes in this fast
+constexpr float kVolStep = 0.02f; // a press or a wheel notch, what windows' own volume keys move
+constexpr double kSeekStep = 5, kSeekEvery = 0.2, kSeekHold = 1.5; // seconds: a step, the least between a held key's, and how long the last one's place is trusted over the player's
+constexpr int kNudgeMs = 100, kNudgeOutMs = 50; // the lyrics' steps: a song's, and an output's, which is worth getting closer
+constexpr double kNudgeSec = 1.6, kNudgeAskSec = 5, kNudgeFade = 0.3; // the readout stays this long, longer while it offers a choice
+constexpr float kNudgeW = 210, kNudgeH = 34, kNudgeAskW = 140, kNudgePickW = 230, kNudgePickPad = 4; // its size; with the choice beside it, the words' share and the switch's
+constexpr double kOutEvery = 1; // how often the default output is looked at
+constexpr float kWordsShown = 0.01f; // less of the words than this: nothing of them to keep smooth
+constexpr wchar_t kNoteWords[] = L"Pronunciation shows under these lyrics"; // said once, the first time it turns itself on
+constexpr double kNoteSec = 8, kNoteAfter = 3; // that note stays this long, and waits for the opening tip to go
+constexpr float kNoteIn = 0.15f, kNoteOut = 0.3f, kNoteH = 38, kNotePad = 18, kNoteUndoW = 60, kNoteUndoH = 26; // how it fades, and its size
 constexpr UINT kVinylCtlKey = 'C'; // the vinyl room's buttons, shown or not
 
 constexpr double kFastFps = 60, kAmbientFps = 30, kQuietFps = 20; // ui motion and glides, music-driven light only, paused drift
@@ -137,6 +152,7 @@ Stage::Stage(Model& m, HMONITOR mon, bool focus) : model(m), mode(m.Glassy() ? 2
     if (!hwnd || !MakeDev(pw, ph)) return;
     access.Attach(hwnd, L"Astraeus fullscreen player");
     access.Enable(model.a11yReader != 0);
+    WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION); // locked: the screen may go dark
     ShowWindow(hwnd, focus ? SW_SHOW : SW_SHOWNA); // the second of a pair shows without taking the keyboard
     if (focus) SetForegroundWindow(hwnd); // keys work right away: esc, space, arrows
     lastMove = openedAt = Seconds();
@@ -144,6 +160,7 @@ Stage::Stage(Model& m, HMONITOR mon, bool focus) : model(m), mode(m.Glassy() ? 2
 }
 
 Stage::~Stage() {
+    HoldScreen(false);
     canvas.reset();
     FreeGlass();
     visual.Reset(); // let go of everything on the device first, then let the driver drop it all
@@ -155,7 +172,7 @@ Stage::~Stage() {
     gfx::Settle(d3d.Get());
     if (frameWait) CloseHandle(frameWait);
     if (leaveTick) CloseHandle(leaveTick);
-    if (hwnd) DestroyWindow(hwnd);
+    if (hwnd) WTSUnRegisterSessionNotification(hwnd), DestroyWindow(hwnd);
     if (--liveStages <= 0) GameMode(false); // the last of the pair: full speed again
 }
 
@@ -171,7 +188,7 @@ bool Stage::MakeDev(UINT pxW, UINT pxH) {
     ComPtr<IDXGISwapChain1> sc;
     ComPtr<IDXGISurface> surface;
     ComPtr<ID2D1DeviceContext> dc;
-    if (FAILED(d3d.As(&dxgi)) || FAILED(gfx::D2D()->CreateDevice(dxgi.Get(), &device)) || (device->SetMaximumTextureMemory(32ull << 20), false) ||
+    if (FAILED(d3d.As(&dxgi)) || FAILED(gfx::D2D()->CreateDevice(dxgi.Get(), &device)) || (device->SetMaximumTextureMemory(kTexMem[mem::Now()]), false) ||
         FAILED(device->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &dc)) ||
         FAILED(dxgi->GetAdapter(&adapter)) || FAILED(adapter->GetParent(IID_PPV_ARGS(&factory))))
         return false;
@@ -225,7 +242,10 @@ LRESULT Stage::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_MOUSEWHEEL:
-        if (!editing) input.wheel += GET_WHEEL_DELTA_WPARAM(wp) / (float)WHEEL_DELTA; // scrolls the lyrics
+        if (float notches = GET_WHEEL_DELTA_WPARAM(wp) / (float)WHEEL_DELTA; !editing) {
+            if (OverCover()) StepVolume(notches * kVolStep);
+            else input.wheel += notches; // scrolls the lyrics
+        }
         lastMove = Seconds();
         return 0;
     case WM_LBUTTONDOWN:
@@ -298,10 +318,9 @@ LRESULT Stage::Handle(UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         Keys((UINT)wp);
+        if (Arrow((UINT)wp, (lp & (1 << 30)) != 0)) return 0;
         if (wp == VK_ESCAPE || wp == 'F' || wp == VK_F11) Leave();
         else if (wp == VK_SPACE) model.media.TogglePlay();
-        else if (wp == VK_RIGHT) model.media.Next();
-        else if (wp == VK_LEFT) model.media.Previous();
         else if (wp == kVinylCtlKey && model.stageVinyl && role == kWhole && StagePrefs::Combo(kVinylCtlKey) == kVinylCtlKey &&
                  kVinylCtlKey != StagePrefs::Get().keySplit && kVinylCtlKey != StagePrefs::Get().keySwap && kVinylCtlKey != StagePrefs::Get().keyWords) { // the vinyl room's buttons, in and out; never over a two screen key picked as c
             model.SetPref(model.stageVinylCtl, L"StageVinylCtl", model.stageVinylCtl ? 0 : 1);
@@ -312,9 +331,7 @@ LRESULT Stage::Handle(UINT msg, WPARAM wp, LPARAM lp) {
             hint = wordsOnly ? L"Lyrics only" : L"Song and lyrics";
             hintAt = Seconds();
         } else if (wp == VK_OEM_4 || wp == VK_OEM_6) { // [ and ]: lyrics a touch earlier or later, remembered
-            model.lyricOffsetMs = (std::clamp)(model.lyricOffsetMs + (wp == VK_OEM_6 ? 100 : -100), -3000, 3000);
-            if (!lyrKey.empty()) model.lyrics.SetOffset(lyrKey, model.lyricOffsetMs); // this song's own, kept for next time
-            nudgeAt = Seconds();
+            Nudge(wp == VK_OEM_6 ? 1 : -1);
         } else if (wp == 'V') { // the same as the faint mark, with nothing on screen
             NextLyrics();
         }
@@ -322,11 +339,135 @@ LRESULT Stage::Handle(UINT msg, WPARAM wp, LPARAM lp) {
     case WM_ACTIVATE:
         if (LOWORD(wp) == WA_INACTIVE) lastMove = -10; // alt-tabbed away: hide the controls
         return 0;
+    case WM_WTSSESSION_CHANGE:
+        if (wp == WTS_SESSION_LOCK) locked = true, HoldScreen(false);
+        else if (wp == WTS_SESSION_UNLOCK) locked = false; // the next frame takes it again
+        return 0;
     case WM_CLOSE:
         Leave();
         return 0;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+void Stage::HoldScreen(bool on) {
+    if (on == holding) return;
+    holding = on;
+    sys::HoldDisplay(sys::kHoldLyrics, on);
+}
+
+void Stage::Say(std::wstring words) {
+    double now = Seconds();
+    bool up = hint && now - hintAt < kHintSec;
+    hintWords = std::move(words);
+    hint = hintWords.c_str();
+    hintAt = up ? now - kHintIn : now; // a held key: the number changes in place, it doesn't fade in again each time
+}
+
+bool Stage::Arrow(UINT vk, bool held) {
+    if (vk != VK_UP && vk != VK_DOWN && vk != VK_LEFT && vk != VK_RIGHT) return false;
+    const StagePrefs& sp = StagePrefs::Get();
+    UINT combo = StagePrefs::Combo(vk);
+    if (combo == sp.keySplit || combo == sp.keySwap || combo == sp.keyWords) return false; // picked for something else, with ctrl or shift
+    int dir = vk == VK_UP || vk == VK_RIGHT ? 1 : -1;
+    if (vk == VK_UP || vk == VK_DOWN) StepVolume(dir * kVolStep);
+    else if (combo & StagePrefs::kShift) SeekBy(dir * kSeekStep, held);
+    else if (dir > 0) model.media.Next();
+    else model.media.Previous();
+    return true;
+}
+
+void Stage::StepVolume(float by) {
+    if (!model.StepVol(by)) return Say(L"No sound output");
+    Say(L"Volume " + w::Pct(model.vol));
+}
+
+void Stage::SeekBy(double seconds, bool held) {
+    const sys::Track& tr = model.track;
+    double len = tr.duration / 1e7, now = Seconds();
+    if (!model.hasTrack) return;
+    if (!tr.canSeek || len <= 0) return Say(L"This player can't seek"); // a key that did nothing would look broken
+    if (held && now - seekAt < kSeekEvery) return; // a held key: the player gets a few places a second, not thirty
+    bool on = now - seekAt < kSeekHold && seekFor == tr.title;
+    double from = on ? seekTo + (tr.playing ? now - seekAt : 0) : tr.Elapsed() / 1e7;
+    seekTo = std::clamp(from + seconds, 0.0, len);
+    seekAt = now;
+    seekFor = tr.title;
+    model.media.Seek(seekTo / len);
+    Say(fmt::Clock(seekTo) + L" / " + fmt::Clock(len));
+}
+
+bool Stage::OverCover() const {
+    if (Shown() == kLyrics || lyrMenu || !Inside(partCover, input.mouse)) return false;
+    return !(WordsUp() && Inside(LyricRect(), input.mouse)); // arranged over each other: the words scroll
+}
+
+int Stage::NudgeBy(bool out, int ms) {
+    int was = out ? model.outDelayMs : model.songOffsetMs;
+    if (out) {
+        model.SetOutDelay(was + ms);
+        return model.outDelayMs - was;
+    }
+    model.SetSongOffset(was + ms);
+    if (!lyrKey.empty()) model.lyrics.SetOffset(lyrKey, model.songOffsetMs); // this song's own, kept for next time
+    return model.songOffsetMs - was;
+}
+
+void Stage::Nudge(int dir) {
+    double now = Seconds();
+    model.SyncOut();
+    if (outSeen != model.outTurn || !WordsUp()) nudgeOut = false, nudgeRun = 0; // another output, or nothing on screen to say which is moving
+    outSeen = model.outTurn;
+    if (NudgeShown(now) <= 0) nudgeRun = 0;
+    nudgeRun += NudgeBy(nudgeOut, dir * (nudgeOut ? kNudgeOutMs : kNudgeMs));
+    nudgeAt = now;
+}
+
+void Stage::NudgeFor(bool out) {
+    if (out == nudgeOut) return;
+    int run = nudgeRun;
+    NudgeBy(nudgeOut, -run); // back to what that one had
+    nudgeOut = out;
+    nudgeRun = NudgeBy(out, run);
+    nudgeAt = Seconds();
+}
+
+bool Stage::NudgeAsks() { return WordsUp() && model.OutWireless() >= Model::kOutSpeaker; }
+
+float Stage::NudgeShown(double now) {
+    if (now - nudgeAt >= kNudgeAskSec || !WordsUp()) return 0; // first: most frames ask nothing more
+    return anim::Clamp01((float)(((NudgeAsks() ? kNudgeAskSec : kNudgeSec) - (now - nudgeAt)) / kNudgeFade));
+}
+
+D2D1_RECT_F Stage::NudgeBox() {
+    float k = K(), x = LyricRect().left, h = kNudgeH * k;
+    if (!NudgeAsks()) return Rect(x, H * 0.04f, kNudgeW * k, h);
+    float w = kNudgeAskW * k + kNudgePickW + kNudgePickPad;
+    return Rect((std::max)(0.0f, (std::min)(x, W - w)), H * 0.04f, w, (std::max)(h, kNudgeH));
+}
+
+void Stage::NudgePill(double now) {
+    float a = NudgeShown(now);
+    if (a <= 0.001f) return;
+    D2D1_RECT_F pill = NudgeBox(), words = pill;
+    float r = Height(pill) / 2;
+    canvas->Fill(pill, r, look.bg.Alpha(0.85f * a));
+    canvas->StrokeV(pill, r, look.hairTop.Alpha(a), look.hairBot.Alpha(a), 1);
+    if (NudgeAsks()) { // whose delay it is: late headphones are late for every song
+        const wchar_t* const names[2] = {L"This song", model.OutWireless() == Model::kOutPhones ? L"These headphones" : L"This speaker"};
+        D2D1_RECT_F pick = {pill.right - kNudgePickW - kNudgePickPad, pill.top + kNudgePickPad, pill.right - kNudgePickPad, pill.bottom - kNudgePickPad};
+        words.right = pick.left;
+        bool fade = a < 0.999f;
+        if (fade) ctx->PushLayer(D2D1::LayerParameters1(pick, nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::IdentityMatrix(), a), nullptr);
+        int picked = sheet::Segmented(ui, look, "st.nudge.for", pick, names, 2, nudgeOut ? 1 : 0, !editing && a > 0.5f);
+        if (fade) ctx->PopLayer();
+        if (picked >= 0) NudgeFor(picked == 1);
+    }
+    int ms = nudgeOut ? model.outDelayMs : model.songOffsetMs;
+    wchar_t txt[48] = L"Lyrics in sync";
+    if (ms) swprintf_s(txt, L"Lyrics %+.*f s", nudgeOut ? 2 : 1, ms / 1000.0); // an output moves in halves of a tenth
+    canvas->Text(txt, words, Weight::Medium, 13 * K(), look.text.Alpha(a), Align::Center);
+    ui.Wake();
 }
 
 void Stage::SyncCover() {
@@ -343,7 +484,7 @@ void Stage::SyncCover() {
     if (!id || !bytes || bytes->empty()) return;
     ComPtr<IWICBitmapSource> src = gfx::Decode(bytes->data(), bytes->size(), 1024); // sharper than the panel's copy, the art is big here
     if (src && SUCCEEDED(ctx->CreateBitmapFromWicBitmap(src.Get(), nullptr, &cover))) {
-        coverBlur = gfx::BakeBlur(ctx.Get(), cover.Get(), 40.0f);
+        coverBlur = gfx::BakeBlur(ctx.Get(), cover.Get(), 40.0f, gfx::kHeavyScale);
         if (model.stageArt) coverArt = gfx::BakeBlur(ctx.Get(), cover.Get(), kStageArtSigma);
     }
     artSeeded = src && model.cfg.albumCol; // same rule as the media page: album colors unless turned off
@@ -551,7 +692,8 @@ void Stage::SyncLyrics(double now) { // asks for the song's lyrics once its leng
         lyrKey = key;
         lyrDoc.reset();
         lyrMenu = false; // its list was the last song's
-        model.lyricOffsetMs = 0; // a new song starts in sync until its own nudge arrives
+        model.SetSongOffset(0); // a new song starts in sync until its own nudge arrives
+        nudgeRun = 0; // what was moved was the last song's
         lyrAsked = -1;
         lyrKeyAt = now;
     }
@@ -563,7 +705,7 @@ void Stage::SyncLyrics(double now) { // asks for the song's lyrics once its leng
     if ((!lyrDoc || lyrDoc->interim || lyrCycling) && lyrAsked >= 0 && now - lyrPoll > 0.25) { // an early version keeps listening for the word-timed one
         lyrPoll = now;
         auto got = model.lyrics.Get(key);
-        if (got && got != lyrDoc) model.lyricOffsetMs = got->offsetMs; // the song's remembered nudge
+        if (got && got != lyrDoc) model.SetSongOffset(got->offsetMs); // the song's remembered nudge
         lyrDoc = got;
         if (lyrCycling && got != lyrCycleFrom) { // the next version landed: a word on where that leaves it
             lyrCycling = false;
@@ -837,6 +979,7 @@ void Stage::Words() { // the lyrics half of a pair: nothing but the words, the w
 void Stage::Leave() { // the compositor shrinks the last frame into the bezel; nothing is drawn while it plays
     if (leaving) return;
     leaving = true;
+    HoldScreen(false);
     leaveAt = Seconds();
     float pw = W * scale, ph = H * scale;
     float cx = model.Edge() == 1 ? 0 : model.Edge() == 2 ? pw : pw / 2, cy = model.Edge() == 0 ? 0 : ph / 2; // where the panel lives
@@ -877,6 +1020,7 @@ void Stage::Leave() { // the compositor shrinks the last frame into the bezel; n
 void Stage::Frame(const Theme& media) {
     if (!ctx) {
         done = true;
+        HoldScreen(false);
         return;
     }
     double now = Seconds();
@@ -886,6 +1030,8 @@ void Stage::Frame(const Theme& media) {
     }
     float dt = lastFrame == 0 ? 1 / 60.0f : (float)(std::min)(now - lastFrame, 0.05);
     lastFrame = now;
+    if (now - outAt >= kOutEvery) outAt = now, model.SyncOut(); // headphones on or off: their own delay, and the light follows the new output
+    if (outSeen != model.outTurn) outSeen = model.outTurn, nudgeOut = false, nudgeRun = 0;
     SyncCover(); // first: a new cover brings its colors
     SyncTheme(media, dt);
     bool shapeMoving = false;
@@ -929,6 +1075,8 @@ void Stage::Frame(const Theme& media) {
         editTab = base + (words && lyrOn ? 1 : 0);
     }
     bool waiting = !lyrDoc && !lyrKey.empty() && now - lyrKeyAt < kLyrWaitSec && (lyrMix > 0.5f || Shown() == kLyrics || (VinylClassic() && vinylLyr > 0.5f)); // next song's lyrics on their way: the layout holds still
+    bool flat = model.batPct >= 0 && model.batPct <= model.batLow && !model.charging; // running low: the charge matters more
+    HoldScreen(model.stageAwake && !paused && !locked && !flat && (lyrOn || waiting)); // reading along with the mouse at rest isn't being away
     if (Shown() != styled) { // the lyrics half sets its words its own way; the full player's are as they always were
         styled = Shown();
         LyricView::Look ls;
@@ -942,12 +1090,22 @@ void Stage::Frame(const Theme& media) {
         ls.anchor = s.lyrAnchor, ls.dim = s.lyrDim, ls.haze = s.lyrHaze, ls.align = (int)std::lround(StagePrefs::Get().shape[at].lyrAlign);
         lyrics.Style(ls);
     }
+    StagePrefs& sp = StagePrefs::Get();
+    int second = lyrOn ? sp.SecondFor(lyrDoc->said, lyrDoc->meant, lyrDoc->foreign) : (int)StagePrefs::kSecondOff;
+    if (lyrOn) lyrics.Second(second); // lines on their way out keep what they had
     if (lyrOn) lyrics.Sync(ctx.Get(), lyrDoc, lyrLaidW, LyricSize()); // lays out a new song's lines before the frame starts
     else if (waiting) lyrics.Sync(ctx.Get(), nullptr, lyrLaidW, LyricSize()); // the old song's lines go, dots wait in their place
     else if (lyrMix < 0.001f) lyrics.Sync(ctx.Get(), nullptr, 0, 0);
     lyrics.Prepare(ctx.Get()); // bakes a few lines' blur, never inside the frame
     VinylBake(); // and the vinyl room's sung line, before the canvas starts its frame
     bool lyrMoving = anim::Approach(lyrMix, (editing ? editTab == 1 : (lyrOn || waiting) && (!model.stageVinyl || Shown() == kLyrics)) ? 1.0f : 0, editing ? kTabRate : kLyrRate, dt, 0.001f); // the record keeps its place: only the sung line shows under it, unless the words alone are asked for
+    bool noteFits = !editing && role != kCover && now - hintAt >= kHintSec && (lyrMix > 0.5f || (VinylClassic() && vinylLyr > 0.5f)); // over the words, and never over a key's own word
+    if (noteFits && second == StagePrefs::kSecondSaid && sp.second == StagePrefs::kSecondAuto && !sp.secondTold && now - openedAt >= kNoteAfter) { // it turned itself on: say so, once ever
+        sp.secondTold = true;
+        sp.secondNoteAt = now;
+        sys::SaveNum(L"LyricSecondTold", 1);
+    }
+    float noteAge = (float)(now - sp.secondNoteAt), note = noteFits ? anim::Clamp01(noteAge / kNoteIn) * anim::Clamp01(((float)kNoteSec - noteAge) / kNoteOut) : 0;
     bool idle = now - lastMove >= kIdleSec && !ui.Captured();
     if (idle && !cursorGone) { // resting: the cursor goes too, not only when it next moves
         POINT p;
@@ -971,7 +1129,15 @@ void Stage::Frame(const Theme& media) {
     if (role != kWhole) canvas->Fill({0, 0, W, H}, 0, Color{0, 0, 0, kPairShade}); // the same shade on both, so the two screens read as one room
     if (Shown() != kLyrics) Clock(H * 0.035f, std::clamp(H / 900.0f, 0.8f, 1.6f)); // the words' half: only the words
     bool menuUp = lyrMenu && !lyrKey.empty();
-    if (menuUp || editing) ui.Block(true); // a click on the list never reaches the lines under it: a line seeks the song. in the editor it's all there to be moved, not pressed
+    D2D1_RECT_F noteBox{};
+    if (note > 0.001f) {
+        float k = K(), nw = canvas->Measure(kNoteWords, Weight::Medium, 13 * k) + kNoteUndoW + 3 * kNotePad, nh = (std::max)(kNoteH * k, kNoteUndoH + 8);
+        noteBox = Rect((W - nw) / 2, H * 0.085f, nw, nh);
+    }
+    bool onNote = note > 0.001f && Inside(noteBox, input.mouse) && !ui.Captured();
+    bool onNudge = NudgeShown(now) > 0 && NudgeAsks() && Inside(NudgeBox(), input.mouse) && !ui.Captured();
+    if (onNudge) nudgeAt = now; // it stays while the mouse is on it
+    if (menuUp || editing || onNote || onNudge) ui.Block(true); // a click on the list never reaches the lines under it: a line seeks the song. in the editor it's all there to be moved, not pressed
     if (Shown() == kLyrics) Words(); // the lyrics half of a pair, or the words alone on one screen
     else { // the song's half of a pair: the stacked layout, on its own; the vinyl room only on a single screen
         float vin = ui.Smooth(Ui::Id("st.vinyl"), model.stageVinyl ? 1.0f : 0, 6); // the two rooms trade places softly; with two screens the song's half turns the record too, its words on the other
@@ -1000,19 +1166,34 @@ void Stage::Frame(const Theme& media) {
         EditLayer(lyrOn, editShow); // both versions while the song has words, vinyl's pair or the player's
         ui.Block(false);
     }
-    if (lyrMenu) LyricsMenu();
-    if (float nudge = anim::Clamp01((float)(1.6 - (now - nudgeAt)) / 0.3f); nudge > 0.001f && (lyrMix > 0.5f || Shown() == kLyrics || (VinylClassic() && vinylLyr > 0.5f)) && role != kCover) { // readout while nudging the lyrics
-        float k = std::clamp(H / 900.0f, 0.8f, 1.6f), pw = 210 * k, ph = 34 * k;
-        D2D1_RECT_F lr = LyricRect(), pill = Rect(lr.left, H * 0.04f, pw, ph);
-        wchar_t txt[48];
-        swprintf_s(txt, L"Lyrics %+.1f s", model.lyricOffsetMs / 1000.0);
-        canvas->Fill(pill, ph / 2, look.bg.Alpha(0.85f * nudge));
-        canvas->StrokeV(pill, ph / 2, look.hairTop.Alpha(nudge), look.hairBot.Alpha(nudge), 1);
-        canvas->Text(model.lyricOffsetMs == 0 ? std::wstring(L"Lyrics in sync") : std::wstring(txt), pill, Weight::Medium, 13 * k, look.text.Alpha(nudge), Align::Center);
-        ui.Wake();
+    if (note > 0.001f) {
+        bool fade = note < 0.999f;
+        if (fade) ctx->PushLayer(D2D1::LayerParameters1(Inset(noteBox, -2, -2), nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::IdentityMatrix(), note), nullptr);
+        Color fill = look.bg;
+        fill.a = 0.85f;
+        float mid = (noteBox.top + noteBox.bottom) / 2, rad = Height(noteBox) / 2;
+        canvas->Fill(noteBox, rad, fill);
+        canvas->StrokeV(noteBox, rad, look.hairTop, look.hairBot, 1);
+        D2D1_RECT_F undo = Rect(noteBox.right - kNotePad / 2 - kNoteUndoW, mid - kNoteUndoH / 2, kNoteUndoW, kNoteUndoH);
+        canvas->Text(kNoteWords, {noteBox.left + kNotePad, noteBox.top, undo.left - kNotePad / 2, noteBox.bottom}, Weight::Medium, 13 * K(), look.text);
+        bool live = note > 0.5f;
+        bool back = sheet::Act(ui, look, Ui::Id("st.lyr.undo"), undo, L"Undo", false, false, live);
+        if (live) ui.Name(L"Undo, hide the pronunciation");
+        if (back) {
+            model.SetPref(sp.second, L"LyricSecond", StagePrefs::kSecondOff);
+            sp.secondNoteAt = now - kNoteSec + kNoteOut; // and it fades
+        } else if (onNote && noteAge > kNoteIn && sp.second == StagePrefs::kSecondAuto) {
+            sp.secondNoteAt = now - kNoteIn; // it stays while the mouse is on it
+        }
+        if (fade) {
+            ctx->PopLayer();
+            ui.Wake();
+        }
     }
+    if (lyrMenu) LyricsMenu();
+    NudgePill(now); // readout while nudging the lyrics
     float since = (float)(now - openedAt), tip = editing ? 0 : anim::Clamp01(since / 0.3f) * anim::Clamp01((2.6f - since) / 0.4f); // in, hold ~2 s, out
-    if (float said = anim::Clamp01((float)(kHintSec - (now - hintAt)) / 0.3f) * anim::Clamp01((float)(now - hintAt) / 0.15f); said > 0.001f && hint) { // what a two screen key just did
+    if (float said = anim::Clamp01((float)(kHintSec - (now - hintAt)) / 0.3f) * anim::Clamp01((float)((now - hintAt) / kHintIn)); said > 0.001f && hint) { // what a two screen key just did
         float k = K(), pw = (std::max)(220 * k, canvas->Measure(hint, Weight::Medium, 13 * k) + 40 * k), ph = 34 * k;
         D2D1_RECT_F pill = Rect((W - pw) / 2, H * 0.085f + 6 * (1 - said), pw, ph);
         Color fill = look.bg;
@@ -1041,9 +1222,9 @@ void Stage::Frame(const Theme& media) {
     input.pressed = input.released = input.rclick = false;
     input.wheel = 0;
     bool fast = editing || ui.Busy() || ui.Captured() || (show > 0.01f && show < 0.99f) || tip > 0.001f || lyrMoving || lyrics.Busy() || swapDim > 0.001f;
-    bool ambient = left + right > 0.03f || beat > 0.02f || rimBusy || (model.stageVinyl && (vinylSpin > 0 || (vinylArm > 0.002f && vinylArm < 0.998f) || (vinylSlide > 0.002f && vinylSlide < 0.998f))); // the music-driven light, and a record turning or its arm on the move
+    bool ambient = left + right > 0.03f || beat > 0.02f || rimBusy || (!paused && (std::max)(lyrMix, classicNow) > kWordsShown && lyrics.Singing(model.track.Elapsed() / 1e7 - model.lyricOffsetMs / 1000.0)) || (model.stageVinyl && (vinylSpin > 0 || (vinylArm > 0.002f && vinylArm < 0.998f) || (vinylSlide > 0.002f && vinylSlide < 0.998f))); // the music-driven light, and a record turning or its arm on the move, a word being lit: a quiet song's sweep stays smooth
     double hz = RefreshOf(screen);
     bool game = GameNow(now); // a game in front elsewhere: nothing needs more than the ambient rate
     UINT sync = editing && (editDrag >= 0 || barHeld) ? 1 : SyncFor(hz, fast && !game ? kFastFps : fast || ambient ? kAmbientFps : kQuietFps); // capped at 60 on fast screens; the slow drift needs far less. a hand on something in the editor: every refresh the screen has
-    if (FAILED(hr) || FAILED(swap->Present(sync, 0))) done = true; // device lost: just leave, the panel is one hover away
+    if (FAILED(hr) || FAILED(swap->Present(sync, 0))) done = true, HoldScreen(false); // device lost: just leave, the panel is one hover away
 }

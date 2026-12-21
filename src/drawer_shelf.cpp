@@ -34,6 +34,18 @@ std::vector<std::wstring> Files(IDataObject* data) { // the paths a drag carries
     return out;
 }
 
+struct Second { // a convert of both loose files and the shelf's own runs as two jobs: what waits, and how the first went
+    bool waits = false;
+    sys::FileJob::Spec spec;
+    uint32_t made = 0, failed = 0;
+    std::wstring error;
+} second; // one panel, one job at a time
+
+bool IsFolder(const std::wstring& path) {
+    DWORD a = path.empty() ? INVALID_FILE_ATTRIBUTES : GetFileAttributesW(path.c_str());
+    return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY);
+}
+
 void Recycle(std::vector<std::wstring> files) { // into the recycle bin, through windows' own copy engine: its progress, its prompts, undo from the bin
     std::thread([files = std::move(files)] {
         HRESULT co = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
@@ -173,6 +185,7 @@ void Drawer::DropDone(IDataObject* data) {
         }
     } else {
         model.shelf.Add(data);
+        if (std::wstring word = model.shelf.TakeNews(); !word.empty()) ShelfToast(word.c_str()); // why nothing landed, or not all of it
     }
     TrackLeave(); // the drag kept mouse messages from us: the panel learns where the mouse is now
     if (!MouseIn()) SetTimer(hwnd, kCloseTimer, (UINT)cfg.closeMs, nullptr);
@@ -236,23 +249,54 @@ void Drawer::ShelfSend() {
     spec.kind = (sys::FileJob::Kind)s.kind;
     spec.format = s.format;
     spec.maxSide = s.maxSide;
-    spec.from = model.shelf.Paths(s.id, s.picks);
+    std::vector<std::wstring> loose, own; // the user's files, and what only the shelf has
+    if (const sys::ShelfItem* it = model.shelf.Find(s.id)) {
+        std::vector<bool> want(it->files.size(), s.picks.empty());
+        for (size_t p : s.picks)
+            if (p < want.size()) want[p] = true;
+        for (size_t i = 0; i < want.size(); ++i)
+            if (want[i])
+                for (auto& path : model.shelf.Paths(s.id, {i})) {
+                    (sys::Shelf::Own(path) ? own : loose).push_back(path);
+                    spec.from.push_back(std::move(path));
+                }
+    }
     if (spec.from.empty()) {
         ShelfToast(L"Its files aren't there any more");
         Redraw();
         return;
     }
-    DWORD a = s.to.empty() ? INVALID_FILE_ATTRIBUTES : GetFileAttributesW(s.to.c_str());
-    spec.to = a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY) ? s.to : L""; // a convert from the menu has none: beside the originals
-    if (spec.kind != sys::FileJob::kConvert) {
-        if (spec.to.empty()) { // no explorer window in front, or it closed since: windows' folder picker asks
-            if (GetCapture() == hwnd) ReleaseCapture();
-            KillTimer(hwnd, kCloseTimer);
-            spec.to = sys::FileJob::PickFolder(hwnd);
-            if (spec.to.empty()) return; // called off
+    auto ask = [&] { // windows' folder picker; empty: called off
+        if (GetCapture() == hwnd) ReleaseCapture();
+        KillTimer(hwnd, kCloseTimer);
+        return sys::FileJob::PickFolder(hwnd);
+    };
+    second = {};
+    if (IsFolder(s.to)) {
+        spec.to = s.to;
+    } else if (spec.kind != sys::FileJob::kConvert) { // no explorer window in front, or it closed since
+        spec.to = ask();
+        if (spec.to.empty()) return;
+    } else if (!own.empty() && !loose.empty() && spec.format == sys::FileJob::kPdf) { // one pdf of them all: beside the first that's somewhere
+        spec.to = loose[0].substr(0, loose[0].find_last_of(L'\\'));
+    } else if (!own.empty()) { // beside the shelf's own copy is a folder that gets emptied: downloads instead. the rest go beside their originals
+        std::wstring down = sys::Shelf::Downloads();
+        if (!IsFolder(down)) down = ask();
+        if (down.empty()) return;
+        if (loose.empty()) {
+            spec.to = down;
+        } else {
+            second.spec = spec;
+            second.spec.to = down;
+            second.spec.from = std::move(own);
+            second.waits = true;
+            spec.from = std::move(loose);
         }
     }
-    if (!model.fileJob.Start(std::move(spec), hwnd, WM_APP_FILEJOB)) ShelfToast(L"That couldn't start");
+    if (!model.fileJob.Start(std::move(spec), hwnd, WM_APP_FILEJOB)) {
+        second = {};
+        ShelfToast(L"That couldn't start");
+    }
     Redraw();
 }
 
@@ -275,7 +319,23 @@ void Drawer::FileJobNews() {
     }
     for (const auto& [from, to] : s.moved) model.shelf.Relocate(from, to);
     if (!s.made.empty()) model.shelf.AddFiles(s.made); // zips and converted pictures land as new cards
-    uint32_t good = s.files > s.failed ? s.files - s.failed : 0;
+    if (second.waits && !s.cancelled) { // the first half is done: the other one goes on, and the word comes once
+        second.waits = false;
+        second.made = (uint32_t)s.made.size(), second.failed = s.failed, second.error = s.error;
+        uint32_t left = (uint32_t)second.spec.from.size();
+        model.fileJob.Seen();
+        if (model.fileJob.Start(std::move(second.spec), hwnd, WM_APP_FILEJOB)) {
+            Redraw();
+            return;
+        }
+        second.made = 0, second.failed = left; // what's in s is already counted
+        second.error = L"that couldn't start";
+    }
+    uint32_t good = (s.files > s.failed ? s.files - s.failed : 0) + second.made, made = (uint32_t)s.made.size() + second.made;
+    bool both = second.made && !s.to.empty();
+    s.failed += second.failed;
+    if (s.error.empty()) s.error = second.error;
+    second = {};
     std::wstring where = s.to.empty() ? L"" : s.to.substr(s.to.find_last_of(L'\\') + 1);
     if (where.empty()) where = s.to;
     auto many = [](uint32_t n, const wchar_t* one, const wchar_t* more) { return n == 1 ? std::wstring(L"1 ") + one : std::to_wstring(n) + L" " + more; };
@@ -299,15 +359,16 @@ void Drawer::FileJobNews() {
             detail = s.made.empty() ? where : s.made[0].substr(s.made[0].find_last_of(L'\\') + 1) + L", on the shelf now";
             break;
         default:
-            title = L"Made " + many((uint32_t)s.made.size(), L"new file", L"new files");
-            detail = s.to.empty() ? L"Beside the originals, and on the shelf" : L"Into " + where + L", and on the shelf";
+            title = L"Made " + many(made, L"new file", L"new files");
+            detail = both ? L"Beside the originals and into " + where + L", and on the shelf" : s.to.empty() ? L"Beside the originals, and on the shelf" : L"Into " + where + L", and on the shelf";
             break;
         }
         if (s.failed) detail = many(s.failed, L"didn't: ", L"didn't, the first: ") + s.error; // some went, some didn't: the reason matters more
         icon = s.kind == sys::FileJob::kConvert ? glyph::Image : glyph::Folder;
     }
     model.fileJob.Seen();
-    if (opened && page == kShelfPage) ShelfToast((title + (s.failed || s.cancelled ? L"  ·  " + detail : L"")).c_str());
+    bool say = s.failed || s.cancelled || (s.kind == sys::FileJob::kConvert && !s.to.empty()); // into a folder nobody picked: it's named
+    if (opened && page == kShelfPage) ShelfToast((title + (say ? L"  ·  " + detail : L"")).c_str());
     else Peek(title, detail, icon, kShelfPage);
     Redraw();
 }
@@ -317,7 +378,9 @@ void Drawer::ShelfKey(WPARAM wp) {
     bool note = model.shelfField == Model::kShelfNote;
     std::wstring& s = note ? model.shelfEdit : model.shelfQuery;
     size_t cap = note ? sys::Shelf::kNoteMax : kQueryMax;
-    if (ch == 22) { // ctrl+v, the first line
+    if (ch == 26) { // ctrl+z: a card taken off comes back
+        model.shelf.AskUndo();
+    } else if (ch == 22) { // ctrl+v, the first line
         for (wchar_t c : sys::ClipText()) {
             if (c == L'\r' || c == L'\n') break;
             if (c >= 32 && s.size() < cap) s += c;

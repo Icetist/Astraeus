@@ -14,7 +14,10 @@
 #include <climits>
 #include <cmath>
 #include <cstring>
+#include <new>
 #include <vector>
+
+#include "mem.h"
 
 using Microsoft::WRL::ComPtr;
 
@@ -30,7 +33,9 @@ constexpr DWORD kGrowMs = 700; // at the end: a page that loads more as it's rea
 constexpr DWORD kParkMs = 40; // the mouse just moved there: the app under it has noticed before the wheel turns
 constexpr size_t kNoisePx = 400; // fewer pixels than this changed: a caret or a spinner, the page held still
 constexpr int kMaxSteps = 400;
-constexpr size_t kMaxPixels = 64u << 20; // the long picture this big at most, about 256 MB
+constexpr size_t kMaxPixels[] = {64u << 20, 32u << 20, 12u << 20}; // by mem::Level: the long picture this big at most, 256, 128 or 48 MB
+constexpr uint64_t kAvailShare = 4; // and no more than this part of the memory free as it starts: copying it takes as much again
+constexpr size_t kMinViews = 2; // but always room for this many views: less is no long picture
 constexpr int kStillSteps = 3; // steps in a row that move nothing: the end of the page
 constexpr int kBarMax = 3; // a bar that stays put is a third of the view at most
 constexpr int kMinOverlap = 12; // rows two views must share to be matched
@@ -282,10 +287,30 @@ struct Stitch { // the long picture, view by view
     std::vector<Placed> placed;
     std::vector<Span> holes; // where it was caught: filled from a later view, once the page under it has scrolled clear
 
-    void Begin(const std::vector<uint8_t>& first, UINT width, UINT height) {
-        w = width, h = height, row = (size_t)w * 4, maxRows = (std::max)((size_t)h, kMaxPixels / w);
-        a = first, out = first, ra = Fingerprint(a, w, h);
+    bool Reserve() { // all the room it may need, once: growing would hold the old and the new together. pages not written yet take no memory
+        const size_t least = (size_t)h * kMinViews;
+        size_t most = kMaxPixels[mem::Now()];
+        if (uint64_t avail = mem::Avail()) most = (std::min)(most, (size_t)(avail / kAvailShare / 4));
+        maxRows = (std::max)(least, most / w);
+        std::vector<uint8_t>().swap(out); // a first try's room goes before the next is asked for
+        for (;;) {
+            try {
+                out.reserve(maxRows * row); // the footer counts in maxRows: it has its room too
+                return true;
+            } catch (const std::bad_alloc&) {
+                if (maxRows <= least) return false;
+                maxRows = (std::max)(least, maxRows / 2); // a shorter picture rather than none
+            }
+        }
+    }
+
+    bool Begin(const std::vector<uint8_t>& first, UINT width, UINT height) { // false: not even a short picture fits in memory
+        w = width, h = height, row = (size_t)w * 4;
+        if (!Reserve()) return false;
+        a = first, ra = Fingerprint(a, w, h);
+        out.insert(out.end(), first.begin(), first.end()); // not assigned: the reserved room stays
         placed = {{0, 0, (int)h}};
+        return true;
     }
 
     RECT Floating(const std::vector<uint8_t>& b, int dy) const { // what stayed where it was on the screen while the page moved: flat colour and lines running down the page don't count, a patch of edges does
@@ -368,6 +393,14 @@ struct Stitch { // the long picture, view by view
     }
     void Footer() {
         if (bottom > 0) out.insert(out.end(), a.begin() + (size_t)(h - bottom) * row, a.end());
+    }
+
+    void Trim() { // a short page gives back the room it never used; a long one has little over, not worth a copy
+        if (out.capacity() / 2 < out.size()) return;
+        try {
+            out.shrink_to_fit();
+        } catch (const std::bad_alloc&) { // no room for the copy: it stays as it is
+        }
     }
 };
 
@@ -463,6 +496,7 @@ int Capture::Go() {
     int end = kNothing;
     auto keep = [&] {
         st.Footer();
+        st.Trim();
         std::lock_guard<std::mutex> lock(mu);
         result.w = st.w, result.h = (UINT)(st.out.size() / st.row);
         for (size_t i = 3; i < st.out.size(); i += 4) st.out[i] = 255; // opaque, whatever the screen said
@@ -488,7 +522,7 @@ int Capture::Go() {
         } back{page, home};
         if (home > 0 && page.To(0) && !Settled(s, next, &view)) return kNoScreen; // from its top
         if (!next.empty()) view.swap(next);
-        st.Begin(view, s.w, s.h);
+        if (!st.Begin(view, s.w, s.h)) return kNoScreen;
         int still = 0;
         const wchar_t* why = L"took every step it could";
         for (int step = 0; step < kMaxSteps; ++step) {
@@ -584,7 +618,7 @@ int Capture::Go() {
     UINT w = (UINT)(box.right - box.left), h = (UINT)(box.bottom - box.top);
     if (s.w != w || s.h != h) return kNoScreen; // the box is inside the area, which is inside the screen: never so
     std::vector<uint8_t> view = Cut(b, whole.w, box), next;
-    st.Begin(Cut(a, whole.w, box), w, h);
+    if (!st.Begin(Cut(a, whole.w, box), w, h)) return kNoScreen;
     int still = 0, notches = kFirstNotches, got = st.Add(view, 0); // the first turn already happened: it's the first step
     int turned = kFirstNotches; // every notch down, to turn back up once it's caught
     for (int step = 0; step < kMaxSteps && !stop; ++step) {

@@ -9,13 +9,14 @@
 #include <thread>
 
 #include "deflate.h"
+#include "mem.h"
 
 namespace sys::filejob {
 
 namespace {
 
-constexpr uint64_t kInMemory = 16ull << 20; // a file up to this is compressed whole, beside others; a bigger one streams
-constexpr uint64_t kAhead = 128ull << 20; // read and compressed but not yet written, at most
+constexpr uint64_t kInMemory[] = {16ull << 20, 8ull << 20, 4ull << 20}; // by mem::Level: a file up to this is compressed whole, beside others; a bigger one streams
+constexpr uint64_t kAhead[] = {128ull << 20, 48ull << 20, 16ull << 20}; // by mem::Level: read and compressed but not yet written, at most
 constexpr size_t kRead = 1u << 20;
 constexpr size_t kOutBuf = 4u << 20;
 constexpr size_t kProbe = 256 * 1024; // a big file's start, compressed as a test
@@ -291,6 +292,8 @@ void Zip(FileJob::Run& r, const FileJob::Spec& s) {
         return;
     }
     r.Doing(Leaf(path));
+    const mem::Level level = mem::Now(); // once: the whole job keeps to it
+    const uint64_t inMemory = kInMemory[level], mostAhead = kAhead[level];
     std::vector<Entry> done;
     std::vector<const Item*> small, big;
     for (const auto& it : items) {
@@ -299,7 +302,7 @@ void Zip(FileJob::Run& r, const FileJob::Spec& s) {
         std::replace(e.name.begin(), e.name.end(), '\\', '/');
         Dos(it.written, e);
         if (!it.dir) {
-            (it.size <= kInMemory ? small : big).push_back(&it);
+            (it.size <= inMemory ? small : big).push_back(&it);
             continue;
         }
         e.name += '/';
@@ -320,7 +323,7 @@ void Zip(FileJob::Run& r, const FileJob::Spec& s) {
             size_t i;
             {
                 std::unique_lock<std::mutex> g(m);
-                cv.wait(g, [&] { return quit || next >= small.size() || ahead < kAhead || next == writing; }); // never so far ahead that memory runs away
+                cv.wait(g, [&] { return quit || next >= small.size() || ahead < mostAhead || next == writing; }); // never so far ahead that memory runs away
                 if (quit || next >= small.size()) return;
                 i = next++;
                 ahead += small[i]->size;

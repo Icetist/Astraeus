@@ -109,11 +109,11 @@ std::vector<BYTE> Render(Cue cue, int style, int volumePct) {
 std::mutex gate; // one cue made and started at a time
 std::shared_ptr<const std::vector<BYTE>> playing; // the wave windows is reading from: kept until the next one replaces it
 std::mutex made; // the waves already worked out
-std::map<int, std::shared_ptr<const std::vector<BYTE>>> waves; // by cue, style and volume: each is worked out once
-constexpr size_t kWavesKept = 24; // a few volumes' worth; past that the oldest set is dropped
+std::map<int, std::shared_ptr<const std::vector<BYTE>>> waves; // by cue, style and volume: each is worked out once, and only one style and volume is kept
+constexpr int kKeysPerCue = kStyles * (kVolMax + 1); // the part of a key that tells style and volume
 
 std::shared_ptr<const std::vector<BYTE>> Wave(Cue cue, int style, int volumePct) { // made once, then reused: under a busy game a cue plays at once
-    int key = ((int)cue * kStyles + style) * (kVolMax + 1) + volumePct;
+    const int look = style * (kVolMax + 1) + volumePct, key = (int)cue * kKeysPerCue + look;
     {
         std::lock_guard<std::mutex> lock(made);
         auto it = waves.find(key);
@@ -121,7 +121,7 @@ std::shared_ptr<const std::vector<BYTE>> Wave(Cue cue, int style, int volumePct)
     }
     auto wave = std::make_shared<const std::vector<BYTE>>(Render(cue, style, volumePct));
     std::lock_guard<std::mutex> lock(made);
-    if (waves.size() >= kWavesKept) waves.clear();
+    std::erase_if(waves, [look](const auto& w) { return w.first % kKeysPerCue != look; }); // trying styles and volumes leaves none of them behind
     waves[key] = wave;
     return wave;
 }
@@ -150,6 +150,11 @@ void Warm(int style, int volumePct) {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
         for (int c = 0; c < kCueCount; ++c) Wave((Cue)c, style, volumePct);
     }).detach();
+}
+
+void Cool() {
+    std::lock_guard<std::mutex> lock(made);
+    waves.clear(); // playing has its own hold on the one windows reads from
 }
 
 }

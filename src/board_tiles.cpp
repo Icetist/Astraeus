@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <ctime>
 
 #include "anim.h"
 #include "glyphs.h"
@@ -127,6 +128,13 @@ void Board::TileCalendar(const D2D1_RECT_F& r, float k) { // a month at a glance
     if (calMonth != 0 && ui.Button(Ui::Id("bd.cal.today"), Rect(in.left, in.top, Width(in) - arrows, head)).clicked) calMonth = 0; // the title brings it home
     int first = FirstDay(), lead = (WeekDay(y, m, 1) - first + 7) % 7, days = DaysIn(y, m);
     int weeks = (lead + days + 6) / 7;
+    constexpr size_t kSoonMost = 2;
+    constexpr float kDayLeast = 20; // a day's row never gets shorter than this for them
+    std::vector<sys::cal::Event> soon; // today's next two, under the month when it's tall enough
+    if (calMonth == 0) soon = model.TodayNext(kSoonMost);
+    float soonH = 19 * hk, foot = soon.empty() ? 0 : soon.size() * soonH + 6 * hk;
+    if ((in.bottom - foot - in.top - head - 6 * k) / (weeks + 1) < kDayLeast) soon.clear(), foot = 0;
+    in.bottom -= foot;
     float cw = Width(in) / 7, top = in.top + head + 6 * k, ch = (in.bottom - top) / (weeks + 1);
     float fs = std::clamp((std::min)(cw, ch) * 0.42f, 9.0f, 30.0f);
     for (int i = 0; i < 7; ++i) {
@@ -142,6 +150,24 @@ void Board::TileCalendar(const D2D1_RECT_F& r, float k) { // a month at a glance
         int wd = (first + col) % 7;
         c.Text(std::to_wstring(d), {cr.left, cr.top, cr.right, cr.bottom}, today ? Weight::Semi : Weight::Regular, fs,
                today ? t.onAccent : wd == 0 || wd == 6 ? t.textDim : t.text, Align::Center);
+        if (model.cals.HasEvents(y, m, d) || model.TodoDueOn(y, m, d)) c.Dot({(cr.left + cr.right) / 2, (cr.top + cr.bottom) / 2 + (std::min)(cw, ch) * 0.33f}, (std::max)(1.4f, fs * 0.11f), today ? t.onAccent : t.accentHi); // something on
+    }
+    int64_t at = std::time(nullptr);
+    for (size_t i = 0; i < soon.size(); ++i) {
+        const sys::cal::Event& e = soon[i];
+        D2D1_RECT_F row = Rect(in.left, in.bottom + 6 * hk + i * soonH, Width(in), soonH);
+        std::wstring when = e.start <= at ? L"Now" : sys::cal::TimeText(e.start), title = e.title.empty() ? L"(No title)" : e.title;
+        float size = 12 * hk, whenW = c.Measure(when, Weight::Medium, size) + 8 * hk;
+        bool join = !e.link.empty() && e.start - sys::cal::kJoinLead <= at;
+        if (join) { // a tap goes into the call
+            Ui::Hit h = ui.Button(Ui::Id("bd.cal.join", (int)i), row);
+            ui.Name(L"Join " + title);
+            if (h.hover) c.Fill(Inset(row, -4, 0), 8, t.text.Alpha(0.06f));
+            if (h.clicked) sys::OpenUri(e.link.c_str());
+            c.Icon(glyph::Meeting, {row.right - size / 2 - 1, (row.top + row.bottom) / 2}, size + 3, t.accentHi, true);
+        }
+        c.Text(when, row, Weight::Medium, size, t.accentHi);
+        c.Text(title, {row.left + whenW, row.top, row.right - (join ? size + 8 : 0), row.bottom}, Weight::Regular, size, t.text);
     }
     if (float n = ui.Wheel(r); n != 0) calMonth += n > 0 ? -1 : 1; // the wheel turns the months
 }
@@ -270,7 +296,8 @@ void Board::TileLyrics(const D2D1_RECT_F& r, float k) { // the fullscreen player
     const sys::Track& tr = model.track;
     D2D1_RECT_F lr = {r.left + 20, r.top + 10, r.right - 20, r.bottom - 10};
     if (lyrics.Has()) {
-        double at = tr.Elapsed() / 1e7 - model.lyricOffsetMs / 1000.0;
+        auto kept = model.lyrics.Get(lyrKey); // this song's own nudge: the model's is whatever fullscreen last played
+        double at = tr.Elapsed() / 1e7 - ((kept ? kept->offsetMs : 0) + model.outDelayMs) / 1000.0;
         double jump = lyrics.Draw(ctx.Get(), c, ui, lr, at, 1, mt, model.hasTrack && tr.playing);
         if (jump >= 0 && tr.canSeek && tr.duration > 0) model.media.Seek(jump * 1e7 / tr.duration);
         return;

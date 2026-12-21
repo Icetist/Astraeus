@@ -178,22 +178,40 @@ void BrightWatch::Stop() {
     impl.reset();
 }
 
-// ---- the volume keys ----
+// ---- the volume keys: the hook lives on a thread of its own, since windows drops one that's slow to answer and every key would wait on a busy ui thread ----
 
 namespace {
-HWND keyTarget = nullptr; // the hook proc is static; only one hook ever exists
-UINT keyMsg = 0;
+constexpr DWORD kKeyStopWaitMs = 2000;
+
+std::atomic<HWND> keyTarget{nullptr}; // the hook proc is static; only one hook ever exists
+std::atomic<UINT> keyMsg{0};
+HHOOK keyHook = nullptr; // written by its thread before keyReady, read by the ui thread after
+DWORD keyThread = 0; // the same
+HANDLE keyReady = CreateEventW(nullptr, FALSE, FALSE, nullptr), keyGone = CreateEventW(nullptr, FALSE, FALSE, nullptr);
 std::atomic<bool> keysUsable{true}; // no speakers to change: the keys go on to windows instead of vanishing
 
 LRESULT CALLBACK KeyProc(int code, WPARAM wp, LPARAM lp) { // keep this short: windows times out slow hooks
-    if (code == HC_ACTION && keyTarget) {
+    if (HWND to = keyTarget.load(); code == HC_ACTION && to) {
         const auto* k = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lp);
         if (keysUsable.load() && (k->vkCode == VK_VOLUME_UP || k->vkCode == VK_VOLUME_DOWN || k->vkCode == VK_VOLUME_MUTE)) {
-            if (wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN) PostMessageW(keyTarget, keyMsg, k->vkCode, 0); // applied on the ui thread, after we return
+            if (wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN) PostMessageW(to, keyMsg.load(), k->vkCode, 0); // applied on the ui thread, after we return
             return 1; // swallowed, so windows never shows its own popup
         }
     }
     return CallNextHookEx(nullptr, code, wp, lp);
+}
+
+void KeyLoop() { // asleep in GetMessage until a key or the quit
+    MSG m;
+    PeekMessageW(&m, nullptr, WM_USER, WM_USER, PM_NOREMOVE); // a queue first, so the quit has somewhere to land
+    HHOOK own = SetWindowsHookExW(WH_KEYBOARD_LL, KeyProc, GetModuleHandleW(nullptr), 0);
+    keyHook = own;
+    keyThread = GetCurrentThreadId();
+    SetEvent(keyReady);
+    if (!own) return; // nothing to keep alive, and nobody will ask it to stop
+    while (GetMessageW(&m, nullptr, 0, 0) > 0) DispatchMessageW(&m);
+    UnhookWindowsHookEx(own);
+    SetEvent(keyGone);
 }
 }
 
@@ -201,16 +219,21 @@ bool VolumeKeys::Start(HWND notify, UINT msg) {
     if (hook) return true;
     keyTarget = notify;
     keyMsg = msg;
-    hook = SetWindowsHookExW(WH_KEYBOARD_LL, KeyProc, GetModuleHandleW(nullptr), 0);
+    ResetEvent(keyGone); // a stop that gave up waiting may have left it set
+    std::thread(KeyLoop).detach(); // never joined: at exit windows ends it with the process
+    WaitForSingleObject(keyReady, INFINITE); // it always answers, hook or no hook
+    hook = keyHook;
     return hook != nullptr;
 }
 
 void VolumeKeys::Usable(bool on) { keysUsable.store(on); }
 
 void VolumeKeys::Stop() {
-    if (hook) UnhookWindowsHookEx(hook);
+    if (!hook) return;
+    keyTarget = nullptr; // the keys go on to windows from this moment
+    PostThreadMessageW(keyThread, WM_QUIT, 0, 0);
+    WaitForSingleObject(keyGone, kKeyStopWaitMs); // it unhooks itself on the way out
     hook = nullptr;
-    keyTarget = nullptr;
 }
 
 }

@@ -150,7 +150,7 @@ void CALLBACK Drawer::DeskEvent(HWINEVENTHOOK, DWORD ev, HWND w, LONG obj, LONG 
     SetTimer(deskSelf->hwnd, kDeskTimer, kDeskSettleMs, nullptr); // a burst of events, a drag: one look once they stop
 }
 
-void Drawer::OnDeskTimer() {
+void Drawer::OnDeskTimer(bool fromWindows) {
     if (!deskOn) return;
     HWND front = GetForegroundWindow();
     HookFront(front);
@@ -164,8 +164,11 @@ void Drawer::OnDeskTimer() {
         SyncThemeNow(); // before it comes or goes: it shows up in the right colors
     }
     SyncDesk();
-    if (desk) desk->LookBehind(); // what's under it may be something else now
-    if (island) SampleInk();
+    if (fromWindows || view != deskView || overNow != deskOver) { // what's under it may be something else now; a recheck that found nothing new leaves the screen reads to the ink's own timers
+        if (desk) desk->LookBehind();
+        if (island) SampleInk();
+    }
+    deskOver = overNow;
     if (view == deskView) {
         if (!opened) SyncStay(); // the long pill just came or went: the island answers
         return;
@@ -353,6 +356,7 @@ void Drawer::Retract() { // the open panel and every hover state gone at once, n
         KillTimer(hwnd, kHoverTimer);
         KillTimer(hwnd, kCloseTimer);
         KillTimer(hwnd, kPeekTimer);
+        trimOwed = true; // the panel or the pill went, or a capture is about to have the screen
         armed = peeking = alarmBanner = drinkAsk = meetAsk = alarmLook = dragging = island = islandLook = grow = false;
         alarmHot = 0;
         alarmSnoozeR = alarmDismissR = {};

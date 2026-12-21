@@ -1,6 +1,7 @@
-// Pictures from one format to another, on every core at once: windows' own codecs read anything it can open and write what
-// it has an encoder for; icons and pdfs are put together here from png and jpeg. A photo's orientation is applied, so it
-// comes out the way it looks; its metadata isn't carried over. Each lands beside its original, never over anything.
+// Pictures from one format to another, on every core at once as far as free memory goes: windows' own codecs read
+// anything it can open and write what it has an encoder for; icons and pdfs are put together here from png and jpeg.
+// A photo's orientation is applied, so it comes out the way it looks; its metadata isn't carried over. Each lands beside
+// its original, never over anything.
 #include "filejob_impl.h"
 
 #include <mferror.h>
@@ -8,8 +9,11 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <condition_variable>
 #include <cstdio>
 #include <thread>
+
+#include "mem.h"
 
 using Microsoft::WRL::ComPtr;
 
@@ -21,6 +25,10 @@ constexpr UINT kIcoSizes[] = {256, 128, 64, 48, 32, 24, 16};
 constexpr double kPdfPt = 72.0 / 96.0; // a pixel at 96 dpi, in points
 constexpr double kDpi = 96;
 constexpr UINT kProbePx = 4;
+constexpr uint64_t kPxBytes = 7; // a photo at work, a pixel: 4 decoded and 3 more laid on white or kept by its codec
+constexpr uint64_t kIcoPxBytes = 4; // an icon's square beside it
+constexpr uint64_t kFreeShare = 4; // all the photos at work together: at most one part in this many of the free memory
+constexpr size_t kWriteMost = 1u << 30; // one WriteFile takes a dword's worth
 constexpr uint8_t kAv1 = 3; // WICHeifCompressionAV1, by value: older sdks don't name it
 const wchar_t* const kExt[FileJob::kFormats] = {L"jpg", L"png", L"webp", L"heic", L"avif", L"tif", L"bmp", L"gif", L"ico", L"pdf",
                                                 L"mp4", L"wmv", L"mp3", L"m4a", L"wav", L"flac", L"wma"};
@@ -72,15 +80,35 @@ WICBitmapTransformOptions Turn(UINT o) { // exif orientation to the turn that un
     }
 }
 
-HRESULT Load(IWICImagingFactory* f, const std::wstring& path, UINT maxSide, ComPtr<IWICBitmap>& out) { // upright, sized, straight bgra
+struct Source { // a picture opened, its pixels not read yet
     ComPtr<IWICBitmapDecoder> dec;
     ComPtr<IWICBitmapFrameDecode> fr;
-    HRESULT hr = f->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &dec);
-    if (SUCCEEDED(hr)) hr = dec->GetFrame(0, &fr); // an animation or a multi-page tiff: its first picture
-    if (FAILED(hr)) return hr;
+    UINT w = 0, h = 0;
+};
+
+HRESULT Open(IWICImagingFactory* f, const std::wstring& path, Source& out) {
+    HRESULT hr = f->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &out.dec);
+    if (SUCCEEDED(hr)) hr = out.dec->GetFrame(0, &out.fr); // an animation or a multi-page tiff: its first picture
+    if (SUCCEEDED(hr)) hr = out.fr->GetSize(&out.w, &out.h);
+    return hr;
+}
+
+bool NoAlpha(IWICImagingFactory* f, IWICBitmapSource* src) { // its format can't hold any see-through; in doubt, no
+    WICPixelFormatGUID px;
+    ComPtr<IWICComponentInfo> info;
+    ComPtr<IWICPixelFormatInfo2> fmt;
+    BOOL clear = TRUE;
+    WICPixelFormatNumericRepresentation kind = WICPixelFormatNumericRepresentationIndexed;
+    if (FAILED(src->GetPixelFormat(&px)) || FAILED(f->CreateComponentInfo(px, &info)) || FAILED(info.As(&fmt))) return false;
+    if (FAILED(fmt->SupportsTransparency(&clear)) || FAILED(fmt->GetNumericRepresentation(&kind))) return false;
+    return !clear && kind != WICPixelFormatNumericRepresentationIndexed; // a palette may have clear colours whatever the format says
+}
+
+HRESULT Load(IWICImagingFactory* f, IWICBitmapFrameDecode* fr, UINT maxSide, bool flat, ComPtr<IWICBitmap>& out) { // upright, sized, straight bgra; flat: bgr if nothing in it can be see-through
+    HRESULT hr = S_OK;
     ComPtr<IWICBitmapSource> cur;
     ComPtr<IWICFormatConverter> conv;
-    if (FAILED(hr = f->CreateFormatConverter(&conv)) || FAILED(hr = conv->Initialize(fr.Get(), GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom)))
+    if (FAILED(hr = f->CreateFormatConverter(&conv)) || FAILED(hr = conv->Initialize(fr, GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom)))
         return hr;
     cur = conv;
     UINT w = 0, h = 0;
@@ -91,7 +119,13 @@ HRESULT Load(IWICImagingFactory* f, const std::wstring& path, UINT maxSide, ComP
         UINT nw = (std::max)(1u, (UINT)(w * k + 0.5)), nh = (std::max)(1u, (UINT)(h * k + 0.5));
         if (SUCCEEDED(f->CreateBitmapScaler(&sc)) && SUCCEEDED(sc->Initialize(cur.Get(), nw, nh, WICBitmapInterpolationModeHighQualityCubic))) cur = sc;
     }
-    if (WICBitmapTransformOptions t = Turn(Orientation(fr.Get())); t != WICBitmapTransformRotate0) {
+    if (flat && NoAlpha(f, fr)) { // after the scaler, so it sees what it would with alpha: the same pixels come out
+        ComPtr<IWICFormatConverter> bgr;
+        if (SUCCEEDED(f->CreateFormatConverter(&bgr)) &&
+            SUCCEEDED(bgr->Initialize(cur.Get(), GUID_WICPixelFormat24bppBGR, WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom)))
+            cur = bgr;
+    }
+    if (WICBitmapTransformOptions t = Turn(Orientation(fr)); t != WICBitmapTransformRotate0) {
         ComPtr<IWICBitmapFlipRotator> rot;
         if (SUCCEEDED(f->CreateBitmapFlipRotator(&rot)) && SUCCEEDED(rot->Initialize(cur.Get(), t))) cur = rot;
     }
@@ -288,16 +322,27 @@ HRESULT Icon(IWICImagingFactory* f, IWICBitmap* src, std::string& out) { // ever
     return S_OK;
 }
 
-struct Page {
-    std::string jpeg;
+struct Page { // a picture made: a pdf's page, or a whole file
+    std::string bytes;
     UINT w = 0, h = 0;
 };
 
-std::string Pdf(const std::vector<Page>& pages) { // one picture a page, each page its picture's size
-    std::string s = "%PDF-1.4\n%\xE2\xE3\xCF\xD3\n";
-    std::vector<size_t> at;
+DWORD Pdf(HANDLE out, std::vector<Page>& pages, const FileJob::Run& r) { // one picture a page, each page its picture's size; straight to disk, each jpeg let go once it's there. 0, or why not
+    std::string s = "%PDF-1.4\n%\xE2\xE3\xCF\xD3\n"; // what goes out next
+    uint64_t base = 0; // where s starts in the file
+    DWORD err = 0;
+    auto put = [&](const std::string& b) {
+        for (size_t n = 0; n < b.size() && !err;) {
+            DWORD w = 0;
+            if (!WriteFile(out, b.data() + n, (DWORD)(std::min)(b.size() - n, kWriteMost), &w, nullptr)) err = GetLastError();
+            else if (!w) err = ERROR_DISK_FULL;
+            n += w;
+        }
+        base += b.size();
+    };
+    std::vector<uint64_t> at;
     char line[256];
-    auto obj = [&] { at.push_back(s.size()); };
+    auto obj = [&] { at.push_back(base + s.size()); };
     obj();
     s += "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n";
     obj();
@@ -305,7 +350,8 @@ std::string Pdf(const std::vector<Page>& pages) { // one picture a page, each pa
     for (size_t k = 0; k < pages.size(); ++k) snprintf(line, sizeof line, "%zu 0 R ", 3 + 3 * k), s += line;
     snprintf(line, sizeof line, "] /Count %zu >>\nendobj\n", pages.size());
     s += line;
-    for (size_t k = 0; k < pages.size(); ++k) {
+    for (size_t k = 0; k < pages.size() && !err; ++k) {
+        if (r.Stop()) return ERROR_CANCELLED;
         size_t p = 3 + 3 * k;
         double w = pages[k].w * kPdfPt, h = pages[k].h * kPdfPt;
         obj();
@@ -320,18 +366,30 @@ std::string Pdf(const std::vector<Page>& pages) { // one picture a page, each pa
         s += "\nendstream\nendobj\n";
         obj();
         snprintf(line, sizeof line, "%zu 0 obj\n<< /Type /XObject /Subtype /Image /Width %u /Height %u /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length %zu >>\nstream\n",
-                 p + 2, pages[k].w, pages[k].h, pages[k].jpeg.size());
+                 p + 2, pages[k].w, pages[k].h, pages[k].bytes.size());
         s += line;
-        s += pages[k].jpeg;
-        s += "\nendstream\nendobj\n";
+        put(s);
+        put(pages[k].bytes);
+        std::string().swap(pages[k].bytes);
+        s = "\nendstream\nendobj\n";
     }
-    size_t xref = s.size();
+    uint64_t xref = base + s.size();
     snprintf(line, sizeof line, "xref\n0 %zu\n0000000000 65535 f \n", at.size() + 1);
     s += line;
-    for (size_t o : at) snprintf(line, sizeof line, "%010zu 00000 n \n", o), s += line;
-    snprintf(line, sizeof line, "trailer\n<< /Size %zu /Root 1 0 R >>\nstartxref\n%zu\n%%%%EOF\n", at.size() + 1, xref);
+    for (uint64_t o : at) snprintf(line, sizeof line, "%010llu 00000 n \n", o), s += line;
+    snprintf(line, sizeof line, "trailer\n<< /Size %zu /Root 1 0 R >>\nstartxref\n%llu\n%%%%EOF\n", at.size() + 1, xref);
     s += line;
-    return s;
+    put(s);
+    return err;
+}
+
+DWORD WritePdf(const std::wstring& path, std::vector<Page>& pages, const FileJob::Run& r) {
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return GetLastError();
+    DWORD err = Pdf(h, pages, r);
+    CloseHandle(h);
+    if (err) DeleteFileW(path.c_str()); // half a pdf is no pdf
+    return err;
 }
 
 bool Write(const std::wstring& path, const std::string& bytes) {
@@ -342,6 +400,68 @@ bool Write(const std::wstring& path, const std::string& bytes) {
     CloseHandle(h);
     if (!ok) DeleteFileW(path.c_str());
     return ok;
+}
+
+class Allowance { // the memory a job's photos share: one waits while the others fill it, but one alone always goes, however large
+public:
+    explicit Allowance(uint64_t bytes) : most(bytes) {}
+    bool Take(uint64_t n, const FileJob::Run& r) { // false: the job was called off
+        std::unique_lock<std::mutex> g(m);
+        cv.wait(g, [&] { return r.Stop() || !holders || (used <= most && n <= most - used); }); // whoever is waited for gives back soon, called off or not: that wakes this
+        if (r.Stop()) return false;
+        ++holders;
+        used += n;
+        return true;
+    }
+    void Give(uint64_t n) {
+        {
+            std::lock_guard<std::mutex> g(m);
+            --holders;
+            used -= n;
+        }
+        cv.notify_all();
+    }
+
+private:
+    const uint64_t most;
+    std::mutex m;
+    std::condition_variable cv;
+    uint64_t used = 0;
+    unsigned holders = 0;
+};
+
+struct Share { // one photo's part of it, given back on the way out
+    Allowance& from;
+    const uint64_t bytes;
+    const bool ok;
+    Share(Allowance& a, uint64_t n, const FileJob::Run& r) : from(a), bytes(n), ok(a.Take(n, r)) {}
+    ~Share() {
+        if (ok) from.Give(bytes);
+    }
+    Share(const Share&) = delete;
+    Share& operator=(const Share&) = delete;
+};
+
+uint64_t Cost(const Source& p, int fmt) { // at full size even if it's made smaller: many codecs decode all of it first
+    uint64_t side = (std::max)(p.w, p.h);
+    return (uint64_t)p.w * p.h * kPxBytes + (fmt == FileJob::kIco ? side * side * kIcoPxBytes : 0);
+}
+
+HRESULT Make(IWICImagingFactory* f, Source& pic, const FileJob::Spec& s, Page& out) { // the picture as its new file's bytes; everything bigger is gone again on return
+    ComPtr<IWICBitmap> bmp;
+    HRESULT hr = Load(f, pic.fr.Get(), s.maxSide, Opaque(s.format), bmp);
+    pic = {}; // read: the codec's own buffers go
+    if (FAILED(hr)) return hr;
+    WICPixelFormatGUID have = {};
+    bmp->GetPixelFormat(&have);
+    if (Opaque(s.format) && have != GUID_WICPixelFormat24bppBGR) {
+        ComPtr<IWICBitmap> flat;
+        if (FAILED(hr = White(f, bmp.Get(), flat))) return hr;
+        bmp = std::move(flat); // the one with alpha isn't kept through the encoding
+    }
+    if (s.format == FileJob::kGif && FAILED(hr = Matte(bmp.Get()))) return hr;
+    bmp->GetSize(&out.w, &out.h);
+    return s.format == FileJob::kIco ? Icon(f, bmp.Get(), out.bytes) : ToMemory(f, bmp.Get(), s.format, s.quality, out.bytes);
 }
 
 std::wstring Stem(const std::wstring& path) {
@@ -438,35 +558,28 @@ void Convert(FileJob::Run& r, const FileJob::Spec& s) {
     std::vector<char> ok(files.size(), 0);
     std::mutex names;
     std::atomic<size_t> next{0};
+    const uint64_t avail = mem::Avail();
+    Allowance allow(avail ? avail / kFreeShare : UINT64_MAX); // unknown: nothing is held back on a guess
     auto work = [&] {
         HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         ComPtr<IWICImagingFactory> f = Factory();
         for (size_t i; f && (i = next++) < files.size() && !r.Stop();) {
             const std::wstring& src = files[i];
             r.Doing(Leaf(src));
-            ComPtr<IWICBitmap> bmp, flat;
-            HRESULT hr = Load(f.Get(), src, s.maxSide, bmp);
-            IWICBitmap* use = bmp.Get();
-            if (SUCCEEDED(hr) && Opaque(s.format) && SUCCEEDED(hr = White(f.Get(), bmp.Get(), flat))) use = flat.Get();
-            if (SUCCEEDED(hr) && s.format == FileJob::kGif) hr = Matte(bmp.Get());
-            std::string bytes;
-            if (SUCCEEDED(hr)) {
-                if (pdf) {
-                    use->GetSize(&pages[i].w, &pages[i].h);
-                    hr = ToMemory(f.Get(), use, FileJob::kPdf, s.quality, pages[i].jpeg);
-                } else if (s.format == FileJob::kIco) {
-                    hr = Icon(f.Get(), use, bytes);
-                } else {
-                    hr = ToMemory(f.Get(), use, s.format, s.quality, bytes);
-                }
-            }
+            Source pic;
+            Page made;
+            HRESULT hr = Open(f.Get(), src, pic);
+            Share share(allow, SUCCEEDED(hr) ? Cost(pic, s.format) : 0, r); // till it's written: a bmp's or a tiff's bytes are as big as the picture
+            if (!share.ok) break;
+            if (SUCCEEDED(hr)) hr = Make(f.Get(), pic, s, made);
+            if (SUCCEEDED(hr) && pdf) pages[i] = std::move(made);
             if (SUCCEEDED(hr) && !pdf) {
                 std::wstring to;
                 {
                     std::lock_guard<std::mutex> g(names);
                     to = Free(s.to.empty() ? Parent(src) : s.to, Stem(src) + L"." + kExt[s.format], &taken);
                 }
-                if (to.empty() || !Write(to, bytes)) hr = to.empty() ? HRESULT_FROM_WIN32(ERROR_FILE_EXISTS) : HRESULT_FROM_WIN32(GetLastError());
+                if (to.empty() || !Write(to, made.bytes)) hr = to.empty() ? HRESULT_FROM_WIN32(ERROR_FILE_EXISTS) : HRESULT_FROM_WIN32(GetLastError());
                 else r.Made(to);
             }
             if (FAILED(hr)) r.Fail(Leaf(src) + L": " + Hr(hr));
@@ -491,8 +604,9 @@ void Convert(FileJob::Run& r, const FileJob::Spec& s) {
         if (ok[i]) kept.push_back(std::move(pages[i]));
     if (kept.empty()) return;
     std::wstring to = Free(s.to.empty() ? Parent(files[0]) : s.to, Stem(files[0]) + L".pdf", &taken); // a stack becomes one pdf, a page each
-    if (to.empty() || !Write(to, Pdf(kept))) r.Fail(Stem(files[0]) + L".pdf: " + Why(to.empty() ? ERROR_FILE_EXISTS : GetLastError()));
-    else r.Made(to);
+    DWORD err = to.empty() ? ERROR_FILE_EXISTS : WritePdf(to, kept, r);
+    if (!err) r.Made(to);
+    else if (err != ERROR_CANCELLED) r.Fail(Stem(files[0]) + L".pdf: " + Why(err));
 }
 
 }

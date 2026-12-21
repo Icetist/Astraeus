@@ -8,7 +8,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cwchar>
+#include <new>
 #include <thread>
+#include <vector>
 
 #include "anim.h"
 #include "glyphs.h"
@@ -24,7 +27,10 @@ constexpr float kPad = 18, kBarR = 24, kSegH = 30, kToolH = 34, kGap = 10, kLine
 constexpr float kChipH = 30, kChipGap = 8, kRowSwitch = 46, kMeterH = 6;
 constexpr float kWheelStep = 48;
 constexpr double kMixWait = 0.35; // edits settle this long before the sound is mixed again
-constexpr double kMixDrift = 0.2; // the mix put back in step when it's this far out
+constexpr double kMixDrift = 0.04; // the mix put back in step when it's this far out: about two pictures, where lips start to look wrong
+constexpr double kMixJump = 0.25; // further out than this, or where its speed can't be nudged: it jumps back instead
+constexpr double kMixSettled = 0.01; // nudged back this close: its own speed again
+constexpr wchar_t kMixDir[] = L"Astraeus clips"; // in windows' temp folder, beside the small copies
 constexpr double kTakeMin = 0.3; // a take shorter than this heard nothing
 constexpr double kTakeSettle = 0.6; // a take this old, with the clip stopped: the clip ended, so does the take
 constexpr float kVolMax = 1.5f; // volumes go to 150%
@@ -41,6 +47,20 @@ double Now() {
 }
 
 std::wstring Pct(float v) { return std::to_wstring((int)std::lround(v * 100)) + L"%"; }
+
+std::wstring MixFolder() { // empty: there's no temp folder
+    wchar_t tmp[MAX_PATH];
+    return GetTempPathW(MAX_PATH, tmp) ? std::wstring(tmp) + kMixDir : std::wstring();
+}
+
+bool SameTiming(const clipedit::Edit& a, const clipedit::Edit& b) { // the pictures fall at the same moments of the finished clip in both: a mix made for one plays in step with the other
+    if (a.from != b.from || a.to != b.to || a.pieces.size() != b.pieces.size()) return false;
+    for (size_t i = 0; i < a.pieces.size(); ++i) {
+        const Piece &p = a.pieces[i], &q = b.pieces[i];
+        if (p.from != q.from || p.to != q.to || p.speed != q.speed || p.cut != q.cut) return false;
+    }
+    return true;
+}
 
 }
 
@@ -243,7 +263,7 @@ void ClipStudio::PanelSound(const Theme& t, const D2D1_RECT_F& r) {
     auto knob = [&](const char* id, const wchar_t* label, float& field, float max) {
         float v = field / max;
         bool released = false;
-        if (sheet::Knob(ui, t, Ui::Id(id), Rect(x, y, w, sheet::kSlideH), label, Pct(field), v, true, released, 0.05f)) field = v * max, knobBusy = true;
+        if (sheet::Knob(ui, t, Ui::Id(id), Rect(x, y, w, sheet::kSlideH), label, Pct(field), v, !busy, released, 0.05f)) field = v * max, knobBusy = true; // still while it's saved
         if (released && knobBusy) knobBusy = false, Commit();
         y += sheet::kSlideH + 8;
     };
@@ -313,7 +333,7 @@ void ClipStudio::PanelMusic(const Theme& t, const D2D1_RECT_F& r) {
     if (hit) cut.song.clear(), cut.songName.clear(), Commit();
     float v = cut.music;
     bool released = false;
-    if (sheet::Knob(ui, t, Ui::Id("cs.vmusic"), Rect(x, y, w, sheet::kSlideH), L"Music volume", Pct(cut.music), v, true, released, 0.05f)) cut.music = v, knobBusy = true;
+    if (sheet::Knob(ui, t, Ui::Id("cs.vmusic"), Rect(x, y, w, sheet::kSlideH), L"Music volume", Pct(cut.music), v, !busy, released, 0.05f)) cut.music = v, knobBusy = true;
     if (released && knobBusy) knobBusy = false, Commit();
     y += sheet::kSlideH + 12;
     c.Text(L"Starts at " + StudioClock(cut.songAt, true) + L" in the finished clip", Rect(x, y, w, kLine), Weight::Regular, kSmall, t.textDim);
@@ -368,27 +388,43 @@ void ClipStudio::MixNow() {
         mixDue = 0;
         return;
     }
-    if (!gamePcm && !noSound) { // waits for the clip's sound
+    if (!gamePcm && !noSound && cut.game > 0) { // waits for the clip's sound; turned all the way down it isn't needed
+        if (busy) return; // a save is reading it already: not twice at once
+        if (!soundAsked) Say(L"Getting the sound ready…");
         LoadSound();
+        mixDue = 0; // asked for again when it's in
         return;
     }
     mixDue = 0;
+    auto song = SongNow();
+    if (!cut.song.empty() && !song && songGone != cut.song) return; // and for the edit's song, the same way: Frame has it read
     mixBusy = true;
     auto w = work;
     clipedit::Edit e = cut;
-    auto own = gamePcm;
-    auto song = cut.song.empty() ? nullptr : songPcm;
+    mixAsked = e; // what the mix will be in step with, once it plays
+    auto own = cut.game > 0 ? gamePcm : nullptr;
     int ver = mixWant;
     HWND to = hwnd;
     std::thread([w, e, own, song, ver, to] {
-        audiofx::Pcm m = audiofx::Mix(e, own.get(), song.get());
-        wchar_t tmp[MAX_PATH];
         std::wstring file;
-        if (GetTempPathW(MAX_PATH, tmp)) {
-            std::wstring dir = std::wstring(tmp) + L"Astraeus clips";
-            CreateDirectoryW(dir.c_str(), nullptr);
-            file = dir + L"\\mix " + std::to_wstring(GetCurrentProcessId()) + L" " + std::to_wstring(ver) + L".wav";
-            if (!audiofx::WriteWav(file, m)) file.clear();
+        try {
+            audiofx::Pcm m = audiofx::Mix(e, own.get(), song.get());
+            const std::wstring dir = MixFolder();
+            if (!dir.empty()) {
+                CreateDirectoryW(dir.c_str(), nullptr);
+                file = dir + L"\\mix " + std::to_wstring(GetCurrentProcessId()) + L" " + std::to_wstring(ver) + L".wav";
+                if (!audiofx::WriteWav(file, m)) {
+                    OutputDebugStringW(L"clip studio: the mix couldn't be written, the clip's own sound plays\n");
+                    DeleteFileW(file.c_str()); // a half-written one isn't left behind
+                    file.clear();
+                }
+            }
+        } catch (const std::bad_alloc&) {
+            OutputDebugStringW(L"clip studio: the mix ran out of memory, the clip's own sound plays\n");
+            if (!file.empty()) DeleteFileW(file.c_str());
+            file.clear();
+            std::lock_guard<std::mutex> lock(w->mu);
+            w->noRoom = true;
         }
         {
             std::lock_guard<std::mutex> lock(w->mu);
@@ -399,7 +435,8 @@ void ClipStudio::MixNow() {
 }
 
 void ClipStudio::SyncMix() {
-    bool use = mixing && mixEngine && clipedit::SoundWork(cut);
+    const bool inStep = mixMade == mixWant || SameTiming(mixTiming, cut); // a mix made before the timing changed would play out of step: the clip's own sound until the new one is in
+    bool use = mixing && mixEngine && clipedit::SoundWork(cut) && inStep;
     if (engine && use != muted) engine->SetMuted(use ? TRUE : FALSE), muted = use; // the mix speaks for the clip
     if (!mixEngine) return;
     if (!use) {
@@ -407,29 +444,88 @@ void ClipStudio::SyncMix() {
         return;
     }
     double outAt = clipedit::ToOut(cut, at);
-    if (playing) {
-        if (mixEngine->IsPaused()) mixEngine->SetCurrentTime(outAt), mixEngine->Play();
-        else if (std::fabs(mixEngine->GetCurrentTime() - outAt) > kMixDrift) mixEngine->SetCurrentTime(outAt);
-    } else if (!mixEngine->IsPaused()) {
-        mixEngine->Pause();
+    if (!playing) {
+        if (!mixEngine->IsPaused()) mixEngine->Pause();
+        return;
     }
+    if (mixEngine->IsPaused()) {
+        mixEngine->SetCurrentTime(outAt), mixEngine->Play(), MixRate(1);
+        return;
+    }
+    const double drift = mixEngine->GetCurrentTime() - outAt, off = std::fabs(drift); // ahead when positive
+    if (off > kMixJump || (off > kMixDrift && !mixNudge)) mixEngine->SetCurrentTime(outAt), MixRate(1); // too far to catch up unheard: a jump
+    else if (off > kMixDrift) MixRate(drift > 0 ? 1 - kMixNudge : 1 + kMixNudge); // a little: slower or faster until it's caught up
+    else if (off < kMixSettled) MixRate(1);
+}
+
+void ClipStudio::MixRate(double r) {
+    if (r == mixRate || !mixEngine) return;
+    if (const HRESULT hr = mixEngine->SetPlaybackRate(r); FAILED(hr)) { // never nudged again: it jumps instead
+        mixNudge = false;
+        wchar_t say[96];
+        swprintf_s(say, L"clip studio: the mix's speed couldn't be set, 0x%08X\n", (unsigned)hr);
+        OutputDebugStringW(say);
+        return;
+    }
+    mixRate = r;
+}
+
+void ClipStudio::DropOldMixes() {
+    if (mixFiles.size() < 2) return;
+    std::vector<std::wstring> kept;
+    for (size_t i = 0; i + 1 < mixFiles.size(); ++i) // the last is the one playing
+        if (!DeleteFileW(mixFiles[i].c_str()) && GetLastError() != ERROR_FILE_NOT_FOUND) kept.push_back(mixFiles[i]); // still held: tried again next time, or on leaving
+    kept.push_back(mixFiles.back());
+    mixFiles = std::move(kept);
+}
+
+void ClipStudio::SweepMixes() {
+    std::thread([] {
+        try {
+            const std::wstring dir = MixFolder();
+            if (dir.empty()) return;
+            const std::wstring mine = L"mix " + std::to_wstring(GetCurrentProcessId()) + L" "; // this run's are this run's to delete
+            std::vector<std::wstring> gone;
+            WIN32_FIND_DATAW fd;
+            const HANDLE h = FindFirstFileW((dir + L"\\mix *.wav").c_str(), &fd);
+            if (h == INVALID_HANDLE_VALUE) return;
+            do {
+                if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && wcsncmp(fd.cFileName, mine.c_str(), mine.size()) != 0) gone.emplace_back(fd.cFileName);
+            } while (FindNextFileW(h, &fd));
+            FindClose(h);
+            for (const std::wstring& f : gone) DeleteFileW((dir + L"\\" + f).c_str());
+        } catch (const std::bad_alloc&) {
+            OutputDebugStringW(L"clip studio: sweeping old mixes ran out of memory\n");
+        }
+    }).detach();
 }
 
 void ClipStudio::LoadSound() {
     if (soundAsked || path.empty()) return;
     soundAsked = true;
     auto w = work;
+    int gen = w->soundGen;
     std::wstring file = path;
     HWND to = hwnd;
-    std::thread([w, file, to] {
+    std::thread([w, file, gen, to] {
         CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-        audiofx::Pcm p;
-        std::wstring why;
-        bool ok = audiofx::Decode(file, p, why);
+        std::shared_ptr<const audiofx::Pcm> got;
+        bool noRoom = false;
+        try {
+            audiofx::Pcm p;
+            std::wstring why;
+            if (audiofx::Decode(file, p, why)) got = std::make_shared<const audiofx::Pcm>(std::move(p));
+        } catch (const std::bad_alloc&) { // a long clip on a pc short of memory: said, and asked for again by what needs it next
+            OutputDebugStringW(L"clip studio: the clip's sound ran out of memory\n");
+            noRoom = true;
+        }
         CoUninitialize();
         {
             std::lock_guard<std::mutex> lock(w->mu);
-            w->sound = ok ? std::make_shared<const audiofx::Pcm>(std::move(p)) : nullptr;
+            if (w->soundGen != gen) return; // another file took its place meanwhile
+            w->soundFor = gen;
+            w->sound = std::move(got);
+            w->soundNoRoom = noRoom;
             w->soundDone = true;
         }
         PostMessageW(to, kWorkMsg, 0, 0);
@@ -448,30 +544,51 @@ void ClipStudio::PickSong() {
     if (FAILED(d->Show(hwnd)) || FAILED(d->GetResult(&item)) || FAILED(item->GetDisplayName(SIGDN_FILESYSPATH, &chosen)) || !chosen) return;
     std::wstring file = chosen;
     CoTaskMemFree(chosen);
+    ReadSong(file, false);
+}
+
+void ClipStudio::ReadSong(const std::wstring& file, bool back) {
     songBusy = true;
     Poke();
     auto w = work;
     HWND to = hwnd;
-    std::thread([w, file, to] {
+    std::thread([w, file, back, to] {
         CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-        audiofx::Pcm p;
+        std::shared_ptr<const audiofx::Pcm> got;
+        std::vector<double> b;
         std::wstring why;
-        bool ok = audiofx::Decode(file, p, why);
-        std::vector<double> b = ok ? audiofx::Beats(p) : std::vector<double>{};
+        try {
+            audiofx::Pcm p;
+            if (audiofx::Decode(file, p, why)) {
+                if (!back) b = audiofx::Beats(p);
+                got = std::make_shared<const audiofx::Pcm>(std::move(p));
+            }
+        } catch (const std::bad_alloc&) { // said as why it couldn't be read
+            OutputDebugStringW(L"clip studio: the song ran out of memory\n");
+            got.reset(), b.clear();
+            why = kNoMemory;
+        }
         CoUninitialize();
         {
             std::lock_guard<std::mutex> lock(w->mu);
-            w->song = ok ? std::make_shared<const audiofx::Pcm>(std::move(p)) : nullptr;
-            w->beats = std::move(b), w->songPath = file, w->songWhy = why, w->songDone = true;
+            w->song = std::move(got);
+            w->beats = std::move(b), w->songPath = file, w->songWhy = why, w->songBack = back, w->songDone = true;
         }
         PostMessageW(to, kWorkMsg, 0, 0);
     }).detach();
 }
 
+std::shared_ptr<const audiofx::Pcm> ClipStudio::SongNow() const {
+    auto it = songs.find(cut.song);
+    return it == songs.end() ? nullptr : it->second;
+}
+
 void ClipStudio::CutQuiet() {
     if (busy) return;
     if (!gamePcm) {
-        Say(noSound ? L"This clip has no sound to look at" : L"Still reading the clip's sound: try again in a moment");
+        if (noSound) return Say(L"This clip has no sound to look at");
+        quietAsked = true; // the press is kept: it runs when the sound is in
+        Say(L"Reading the clip's sound. Silent parts are cut when it's in");
         LoadSound();
         return;
     }
@@ -555,6 +672,6 @@ void ClipStudio::VoiceToggle() {
     if (!clipedit::Kept(cut, at) || at >= cut.to - 0.05) Seek(clipedit::NextKept(cut, at >= cut.to - 0.05 ? cut.from : at));
     takeAt = clipedit::ToOut(cut, at);
     takeStarted = Now();
-    engine->Play();
+    PlayEngine(); // from the playhead, wherever the paused pictures had it
     Say(L"Recording. Press Stop recording when you're done");
 }

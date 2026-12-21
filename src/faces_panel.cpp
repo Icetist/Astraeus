@@ -333,7 +333,7 @@ void Forecast(Canvas& c, const Theme& t, const D2D1_RECT_F& r, float& y, const H
         wchar_t day[16] = {};
         GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, 0, &st, L"dddd", day, 16, nullptr);
         float ry = y + i * 30;
-        c.Text(i == 0 ? L"Today" : day, Rect(r.left, ry, 110, 26), Weight::Medium, 12.5f, t.text);
+        c.Text(day, Rect(r.left, ry, 110, 26), Weight::Medium, 12.5f, t.text);
         c.Icon(WxIcon(d.code, true), {r.left + 128, ry + 13}, 18, t.textDim, true);
         c.Text(WxText(d.code), Rect(r.left + 146, ry, 120, 26), Weight::Regular, 11.5f, t.textDim);
         c.Text(Deg(d.loC, h.fahrenheit), Rect(r.left + 270, ry, 40, 26), Weight::Regular, 12, t.textDim, Align::Right);
@@ -890,6 +890,8 @@ Act Click(int kind, bool right, const Host& h) {
         SendInput(4, in, sizeof(INPUT));
         return Act::kNone;
     }
+    if (key == "cal.next" && !right && JoinPlan()) return Act::kNone; // straight into the call, when there's one to join
+    if (key.rfind("cal.", 0) == 0) return Act::kCalendar;
     bool hasPanel = FieldCount(SetupFor(m.key)) > 0 || key == "time.screen" || key == "time.timeline" || key == "list.notes" || key == "list.habits" || key == "sys.drives" || key.rfind("files.", 0) == 0 ||
                     key.rfind("stock.", 0) == 0 || key.rfind("sport.", 0) == 0 || key.rfind("wx.", 0) == 0 || key == "clock.wx" || key == "clock.today"; // markets, games and the forecast open in full
     return hasPanel ? Act::kPanel : Act::kNone;

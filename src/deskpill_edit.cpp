@@ -27,13 +27,14 @@ constexpr float kBackRate = 9, kFollow = 22, kTurn = 13;
 constexpr float kShakeRate = 7, kShakeReach = 7;
 constexpr float kBackFrom = 1.05f; // the wallpaper settles from a little closer
 
-constexpr int kAll[] = {Model::kDClock, Model::kDDate, Model::kWWeather, Model::kDMusic, Model::kDLyrics, Model::kDCover, Model::kDBars, Model::kDTimer, Model::kDVolume, Model::kDWifi, Model::kWCpu, Model::kWGpu, Model::kWRam, Model::kWNet, Model::kWDisk, Model::kWBattery, Model::kDBtBattery, Model::kWWork, Model::kWLang, Model::kWTitle, Model::kWMarket, Model::kDScore, Model::kDRecord};
+constexpr int kAll[] = {Model::kDClock, Model::kDDate, Model::kWWeather, Model::kDMusic, Model::kDLyrics, Model::kDCover, Model::kDBars, Model::kDTimer, Model::kDVolume, Model::kDWifi, Model::kWCpu, Model::kWGpu, Model::kWRam, Model::kWNet, Model::kWDisk, Model::kWBattery, Model::kDBtBattery, Model::kWWork, Model::kWLang, Model::kWTitle, Model::kWMarket, Model::kDScore, Model::kDRecord, Model::kDNext};
 
 constexpr int kTileCols = 7;
 constexpr float kTileH = 56, kTileGap = 8, kTileR = 14, kHintH = 18; // the widgets as tiles: each one's mark, name and what it shows now
 
 int ItemIcon(int kind) { // a tile's mark: always the same, whatever the item shows right now
     switch (kind) {
+    case Model::kDNext: return glyph::Meeting;
     case Model::kDRecord: return glyph::Pad;
     case Model::kDBtBattery: return glyph::Bluetooth;
     case Model::kDClock: return glyph::Schedule;
@@ -63,6 +64,7 @@ int ItemIcon(int kind) { // a tile's mark: always the same, whatever the item sh
 
 const wchar_t* ItemHint(int kind) { // what a tile does, under the tiles while it's hovered
     switch (kind) {
+    case Model::kDNext: return L"Your next event, from an hour before. Click it to join its call, from 10 minutes before until the end";
     case Model::kDRecord: return L"While a game is recorded: a red dot, and Clip saved when you keep one. Click it to save a clip";
     case Model::kDBtBattery: return L"Your connected Bluetooth devices' battery, the lowest first";
     case Model::kDClock: return L"The time. Drop any item on the pill's middle to put it there";
@@ -95,6 +97,7 @@ const wchar_t* ItemIdle(int kind) { // a tile's second line when the item has no
     case Model::kDMusic: case Model::kDCover: case Model::kDBars: return L"With a song";
     case Model::kDLyrics: return L"Sings along"; // short: a tile fits about fourteen letters
     case Model::kDRecord: return L"While recording";
+    case Model::kDNext: return L"An hour before";
     case Model::kDBtBattery: return L"When connected";
     case Model::kDTimer: return L"When one runs";
     case Model::kDScore: return L"During games";
@@ -201,7 +204,7 @@ void DeskPill::DrawStudio(const Theme& t) {
 
 History::Snap DeskPill::SpecSnap() const { // its place and size, both shapes, its bodies, then its items
     History::Snap s{(float)spec.edge, spec.pos, spec.apps ? 1.0f : 0, (float)spec.fill, (float)spec.fillApps, spec.desk ? 1.0f : 0, model.pillDesk ? 1.0f : 0, // picking long here can turn the desktop's pill on: undone with it
-                    (float)DeskMid(), (float)AppsMid()}; // the middles sit in the head: kept out of the items, where -1 parts the two sets
+                    (float)DeskMid(), (float)AppsMid(), spec.hideNext ? 1.0f : 0}; // the middles sit in the head: kept out of the items, where -1 parts the two sets
     for (const Spec::Shape& sh : spec.shape) s.push_back(sh.len), s.push_back(sh.gap), s.push_back(sh.floats ? 1.0f : 0), s.push_back(sh.thick);
     for (int k : DeskSet()) s.push_back((float)k);
     s.push_back(kSetMark), s.push_back(spec.split ? 1.0f : 0); // then whether it splits, and the set for when not on desktop
@@ -210,9 +213,10 @@ History::Snap DeskPill::SpecSnap() const { // its place and size, both shapes, i
 }
 
 void DeskPill::SpecLoad(const History::Snap& s) {
-    constexpr size_t kHead = 9, kPerShape = 4, kItems = kHead + 2 * kPerShape;
+    constexpr size_t kHead = 10, kPerShape = 4, kItems = kHead + 2 * kPerShape;
     if (s.size() < kItems) return;
     int deskMid = (int)s[7], appsMid = (int)s[8];
+    spec.hideNext = s[9] > 0.5f;
     spec.edge = (int)s[0], spec.pos = s[1], spec.apps = s[2] > 0.5f, spec.fill = (int)s[3], spec.fillApps = (int)s[4], spec.desk = s[5] > 0.5f;
     if (int pill = s[6] > 0.5f ? 1 : 0; pill != model.pillDesk) model.SetPref(model.pillDesk, L"PillDesktop", pill);
     for (int i = 0; i < 2; ++i) {
@@ -250,6 +254,7 @@ void DeskPill::Commit() {
     if (model.deskItems != DeskSet()) model.SetDeskItems(DeskSet());
     num(model.deskSplit, L"DeskSplit", spec.split ? 1 : 0);
     if (spec.split && model.deskItemsApps != AppsSet()) model.SetDeskItemsApps(AppsSet());
+    num(model.deskNextHide, L"DeskNextHide", spec.hideNext ? 1 : 0);
     num(model.deskMid, L"DeskMid", DeskMid());
     num(model.deskMidApps, L"DeskMidApps", spec.split ? AppsMid() : DeskMid()); // not split: one set, one middle
 }
@@ -276,6 +281,7 @@ void DeskPill::Leave() {
     wallFor = 0;
     wall.Reset();
     wallBlur.Reset();
+    if (spec.fill != kFillGlass && spec.fillApps != kFillGlass) wallSmall.Reset(); // kept for glass alone
     bool wasStudio = studio;
     if (studio) {
         studio = false;
@@ -511,6 +517,12 @@ void DeskPill::DrawBar(const Theme& t) {
         if (fill == kFillClear) inkDue = lastFrame + 0.05;
         Commit();
     }
+    constexpr float kHideW = 104;
+    if (Has(Model::kDNext)) { // event titles on a pill that's always in sight aren't everyone's business
+        if (BarButton(t, "dk.nexthide", Rect(right - kHideW, bodies, kHideW, kChipH), L"Hide titles", spec.hideNext)) spec.hideNext = !spec.hideNext, Commit();
+        ui.Mark(Ui::Role::Toggle, spec.hideNext);
+        ui.Name(L"Hide event titles on Next up");
+    }
     if (!input.down && !input.released) moved = false;
 }
 
@@ -556,7 +568,7 @@ void DeskPill::DrawBarHead(const Theme& t, const D2D1_RECT_F& bar) { // which pl
         for (Spec::Shape& s : spec.shape) s = {kDefLen, kDefGap, true, kDefThick};
         spec.items = spec.itemsOther = Model::DeskDefaults();
         spec.mid = spec.midOther = Model::kMidAuto;
-        spec.split = false;
+        spec.split = spec.hideNext = false;
         SetPreview(false);
         Commit();
     }

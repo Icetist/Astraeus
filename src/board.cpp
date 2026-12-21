@@ -306,6 +306,7 @@ uint64_t Board::Look(int kind) const { // what the tile would show, coarsely: th
         SYSTEMTIME st;
         GetLocalTime(&st);
         s = std::to_wstring(st.wDay) + L':' + std::to_wstring(kind == Model::kBdClock ? st.wHour * 60 + st.wMinute : calMonth);
+        if (kind == Model::kBdCalendar) s += L"|" + model.CalSig(); // its dots, and today's next two
         break;
     }
     case Model::kBdCpu: s = pct(x.cpu) + L"," + std::to_wstring(model.cpuHist.Version()); break;
@@ -390,7 +391,7 @@ void Board::SyncCover() {
     const auto& bytes = model.track.cover;
     if (!id || !bytes || bytes->empty()) return;
     ComPtr<IWICBitmapSource> src = gfx::Decode(bytes->data(), bytes->size(), 512);
-    if (src && SUCCEEDED(ctx->CreateBitmapFromWicBitmap(src.Get(), nullptr, &cover))) coverBlur = gfx::BakeBlur(ctx.Get(), cover.Get(), 30.0f);
+    if (src && SUCCEEDED(ctx->CreateBitmapFromWicBitmap(src.Get(), nullptr, &cover))) coverBlur = gfx::BakeBlur(ctx.Get(), cover.Get(), 30.0f, gfx::kHeavyScale);
 }
 
 void Board::SyncLyrics(double now) { // as the fullscreen player does: asked for once the length is known, picked up when they land

@@ -36,6 +36,7 @@ struct Net {
     std::wstring wanIp;  // filled async by FetchWan
     double upBps = 0, downBps = 0;  // bytes per sec
     bool online = false;
+    bool wifiLink = false;  // online over wi-fi, even when windows won't say which network
 };
 
 class NetSrc {
@@ -127,17 +128,24 @@ private:
     std::unique_ptr<Impl> impl;
 };
 
+// what the forecast left out stays unknown, never 0: -1, or these where a number below zero means something
+constexpr double kNoTemp = -1000;
+constexpr int kNoZone = 100000;
+
 struct WxHour {
     int hour = 0;  // local hour of day
     double tempC = 0;
     int code = 0;
     bool day = true;
+    int rainPct = -1;  // chance of rain
+    double rainMm = -1;
 };
 
 struct WxDay {
     int y = 0, m = 0, d = 0;
     double hiC = 0, loC = 0;
     int code = 0;
+    int rainPct = -1;
 };
 
 struct Wx {
@@ -150,7 +158,15 @@ struct Wx {
     int nHours = 0;
     WxDay days[5];  // the days after today
     int nDays = 0;
+    double feelsC = kNoTemp;
+    double windKmh = -1, rainMm = -1, uvMax = -1;  // rain: the whole day's
+    int humidity = -1;  // percent
+    int sunrise = -1, sunset = -1;  // minutes into the place's day; a sunset after midnight counts on past 1440. both or neither: there's no sunrise in a polar night
+    int zoneMin = kNoZone;  // the place's clock ahead of utc, in minutes
+    ULONGLONG at = 0;  // GetTickCount64 when it came
 };
+Wx& LatestWx();  // the forecast on screen, for what's drawn away from the model, which keeps it up to date. ui thread only
+std::wstring WxSoon(const Wx& w, bool h24);  // "Rain around 3 PM", empty when none is likely in the next hours or it's already coming down
 
 class WxSvc {
 public:
@@ -225,7 +241,9 @@ void ForgetScreenIds(); // the displays changed
 float Brightness(const RECT& r); // average luminance 0..1 of what's on screen there, from one tiny downscaled copy
 
 void SetEco(bool on); // efficiency mode + low memory priority while idle
-void SetAwake(bool on);  // keep display awake
+enum HoldWhy { kHoldAwake, kHoldLyrics, kHoldWhys };
+void HoldDisplay(HoldWhy why, bool on); // the screen stays on until every hold is let go; each on needs its off. ui thread
+void SetAwake(bool on);  // keep display awake: the switch's own hold
 void OpenSnip();
 void OpenUri(const wchar_t* uri);
 

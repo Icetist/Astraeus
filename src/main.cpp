@@ -19,6 +19,7 @@
 #include "gfx.h"
 #include "model.h"
 #include "glyphs.h"
+#include "sys_clips.h"
 #include "sys_sound.h"
 #include "sys_toast.h"
 #include "tray.h"
@@ -43,6 +44,8 @@ constexpr DWORD kTaskGoneMs = 2000; // long enough for the scheduler to take the
 constexpr unsigned kShellFastTicks = 120; // tray icon and fullscreen notices: retried every second for two minutes, then every half minute
 constexpr unsigned kShellSlowTicks = 30;
 constexpr LONGLONG kLogMax = 256 << 10; // astraeus.log starts over past this
+constexpr DWORD kSavesWaitMs = 5000; // clips still being written as we go: waited for this long at most
+constexpr unsigned kTidyTick = 60; // seconds after the start: what earlier runs left of unfinished clips goes
 constexpr UINT_PTR kMixTimer = 3; // the mixer's meters and ducking, only while they need it
 constexpr UINT kMixMs = 100;
 constexpr int kMixIcon = 0xE429; // the banner's mark: tune
@@ -444,6 +447,7 @@ LRESULT CALLBACK HostProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             ++app->ticks;
             RetryShell();
             if (app->ticks == 3) app->model->Prefetch(); // weather is ready before the panel first opens
+            if (app->ticks == kTidyTick) sys::clips::Tidy();
             if (app->cfg.autoUpdate && app->model->autoUpdate && (app->ticks == 30 || app->ticks % 10800 == 0)) // 30s after launch, then every 3h
                 app->updater.Check(app->host, WM_APP_UPDATE);
             if (app->restartPending && !app->drawer->Busy() && !app->drawer->UnderFullscreen()) Relaunch(); // never yank the panel away mid-use, nor a game or a video out of fullscreen: a starting copy can take the focus
@@ -529,20 +533,24 @@ LRESULT CALLBACK HostProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case kOpenPanel: app->drawer->KeyOpen(); break;
         case kExport: // from settings: windows' own dialogs, owned by the host so the panel can go
             SetForegroundWindow(hwnd); // we were just clicked: the dialog may come to the front
-            if (backup::Export(hwnd, app->cfgPath)) Notify(L"Settings exported", L"Import the file on any PC to bring them back");
+            if (backup::Export(hwnd, app->cfgPath)) Notify(L"Settings exported", L"Accounts are left out: connect them again after an import");
             break;
         case kImport:
             SetForegroundWindow(hwnd);
             if (backup::Import(hwnd, app->cfgPath)) Restart(app->exePath); // a clean start on the imported settings
             break;
         case kReset:
-            backup::Reset();
-            Restart(app->exePath);
+            SetForegroundWindow(hwnd); // it asks first: the question may come to the front
+            if (backup::Reset(hwnd)) Restart(app->exePath);
             break;
         }
         return 0;
     case WM_ENDSESSION:
-        if (wp) PostQuitMessage(0); // logoff/shutdown, exit cleanly
+        if (wp) {
+            if (app && app->model) app->model->clip.Off(); // a clip still waiting for its last seconds takes what there is
+            sys::clip::WaitUnderway(kSavesWaitMs); // here: windows may end us as soon as this returns
+            PostQuitMessage(0); // logoff/shutdown, exit cleanly
+        }
         return 0;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
@@ -731,7 +739,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         if (!state.model->quiet) state.drawer->SayUpdated(); // do not disturb: the tray still says so
         tray::SetUpdate(tray::Upd::Updated); // the tray says so too until the next check
     }
-    gfx::GiveBack(); // trim startup memory
     state.iniTime = IniTime();
     state.iniWatch = FindFirstChangeNotificationW(state.dir.c_str(), FALSE, FILE_NOTIFY_CHANGE_LAST_WRITE); // edits to astraeus.ini apply live
 
@@ -743,10 +750,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     state.model.reset();
     DestroyHost();
     gfx::Shutdown();
-    OleUninitialize();
-    if (state.mutex) {
+    if (state.mutex) { // before the wait: started again at once, the new copy finds its place free
         ReleaseMutex(state.mutex);
         CloseHandle(state.mutex);
     }
+    sys::clip::WaitUnderway(kSavesWaitMs); // the key pressed and then quit: the clip is there. everything of ours is off the screen by now
+    OleUninitialize();
     return 0;
 }

@@ -18,7 +18,11 @@ struct Game {
 };
 
 std::vector<Game> Scan(); // every library found; reads files and the registry, so off the ui thread
+std::vector<std::wstring> Watched(); // the folders launchers write a new game into, on fixed drives only: a watched usb drive couldn't be ejected
 int Match(const std::vector<Game>& games, const std::wstring& exeLower); // which game that program belongs to, -1 for none; helpers (crash reporters, installers) never count
+bool NotGame(const std::wstring& exeLower); // a browser, a player, a recorder or windows' own: never a game, whatever lists it
+DWORD WindowPid(HWND w); // the program behind a window; a store app's frame gives the app inside it, not the frame's host
+std::wstring NewVersion(const std::wstring& exeLower); // a program kept in a folder per version that moved on to a newer one: where it is now, empty when none
 HWND Alive(const std::vector<Game>& games, int game); // a window that game still has open, null when none is left: a starter or its launcher hands over to the game itself and the session goes on, a launcher left in the tray doesn't hold it open
 bool Sniff(const std::wstring& exe, HWND win, Game& out); // a program in no library that is a game all the same: a java game's window, or an engine's files beside it
 std::wstring Lower(std::wstring s);

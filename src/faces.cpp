@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <cwchar>
 #include <cwctype>
 
@@ -12,6 +13,7 @@
 #include "feeds.h"
 #include "glyphs.h"
 #include "sports.h"
+#include "sys.h"
 
 namespace faces {
 namespace {
@@ -26,12 +28,17 @@ constexpr float kSparkEnd = 4; // room for the dot at a line's end
 constexpr float kBadge = 34; // the soft square behind a launcher's icon
 constexpr float kThreeFrom = 240; // narrower than this: two clock faces, not three
 constexpr float kCellLeast = 38; // a forecast's narrowest column
+constexpr float kDayRowsFrom = 150; // this much room: a forecast's days are rows with their range, else columns
+constexpr float kBeside = 88, kBesideBig = 112; // today's column, left of the days
+constexpr int kRainShown = 20; // percent: a lower chance of rain isn't worth a number
+constexpr double kCurveSpan = 4; // degrees: a flatter day than this still draws as flat
 constexpr float kWatchRoomy = 190; // this much room: a watchlist's prices fit beside its changes
 constexpr uint32_t kUp = 0x4ADE80, kDown = 0xFF6B6B, kUpPale = 0x15803D, kDownPale = 0xDC2626; // the pale ones for a light tile
 
 Color Good(const Theme& t) { return Color::Rgb(theme::Luma(t.text) < 0.4f ? kUpPale : kUp); }
 Color Bad(const Theme& t) { return Color::Rgb(theme::Luma(t.text) < 0.4f ? kDownPale : kDown); }
 
+constexpr int kHourSec = 3600;
 constexpr int kClockG = glyph::Timer, kWebG = glyph::Web, kMoneyG = glyph::Bolt, kPeopleG = glyph::Phone;
 
 const Meta kAll[] = {
@@ -51,14 +58,16 @@ const Meta kAll[] = {
     {"clock.wx", L"Clock & Weather", L"Time, date and temperature as three blocks", kClocks, kClockG, 6, 1, 168, 216, nullptr, false},
     {"clock.flip", L"Flip Clock", L"Split-flap digits that turn over each minute", kClocks, kClockG, 7, 1, 92, 160, nullptr, true},
     // weather
-    {"wx.details", L"Weather Details", L"Wind, rain and the day's range", kWeather, glyph::Cloud, 6, 1, 160, 224, "sky", false},
+    {"wx.details", L"Weather Details", L"Wind, rain, what it feels like and the day's range", kWeather, glyph::Cloud, 6, 1, 160, 224, nullptr, false},
     {"wx.forecast", L"Weather Forecast", L"The next four days", kWeather, glyph::Cloud, 6, 1, 176, 256, nullptr, false},
     {"wx.todayfc", L"Today & Forecast", L"Today next to the next three days", kWeather, glyph::Cloud, 6, 2, 196, 280, nullptr, false},
     {"wx.status", L"Weather Status", L"The conditions in words, with your city", kWeather, glyph::Cloud, 6, 1, 148, 216, nullptr, false},
-    {"wx.hourly", L"Hourly", L"The next six hours", kWeather, glyph::Cloud, 6, 2, 196, 280, nullptr, false},
-    {"wx.sun", L"Sunrise & Sunset", L"Where the sun is between the two", kWeather, glyph::ClearDay, 7, 1, 148, 216, "sky", false},
+    {"wx.hourly", L"Hourly", L"The next six hours as a line, with the chance of rain under it", kWeather, glyph::Cloud, 6, 2, 196, 280, nullptr, false},
+    {"wx.sun", L"Sunrise & Sunset", L"Where the sun is between the two", kWeather, glyph::ClearDay, 7, 1, 148, 216, nullptr, false},
     // productivity
     {"time.timeline", L"Day Timeline", L"Your whole day on one line", kWork, glyph::Timer, 6, 2, 220, 320, "screen", false},
+    {"cal.next", L"Next Up", L"Your next event, counting down, and the way into its call", kWork, glyph::Calendar, 7, 0, 148, 208, nullptr, false},
+    {"cal.agenda", L"Agenda", L"Today's events and to-dos, in order", kWork, glyph::Calendar, 6, 1, 196, 280, nullptr, false},
     {"time.screen", L"Screen Time", L"Today in front of the PC, by hour and by app", kWork, glyph::Pc, 7, 1, 148, 224, "screen", false},
     {"time.timer", L"Timer", L"A countdown that starts in one click", kWork, glyph::Timer, 7, 0, 112, 160, nullptr, false},
     {"time.stopwatch", L"Stopwatch", L"Start, pause and lap from here", kWork, glyph::Timer, 7, 0, 112, 160, nullptr, false},
@@ -185,7 +194,6 @@ feeds::Series Sample(const std::string& id) {
     s.ok = true, s.value = 1284, s.total = 48210, s.week = 12840, s.change = 0.124, s.extra = 7, s.extra2 = 1250, s.text = L"Followers";
     for (int i = 0; i < kPoints; ++i) s.points.push_back(40 + 25 * std::sin(i * 0.55) + i * 1.6);
     if (id.rfind("quote:", 0) == 0) s.value = 212.48, s.change = 0.0087;
-    if (id == "sky") s.points = {360, 1080}, s.value = 12, s.extra = 0.4;
     if (id == "thermal") s.value = 62;
     if (id == "rates") s.value = 0.92, s.text = L"1 USD in EUR";
     if (id == "metric") s.value = 68120, s.text = L"BTC-USD";
@@ -226,10 +234,11 @@ void Head(Canvas& c, const Theme& t, const D2D1_RECT_F& r, int g, const std::wst
     c.Text(name, Rect(x + kHeadIcon + 6, y, Width(r) - 2 * kPad - kHeadIcon - 6 - rightRoom, kHeadH), Weight::Medium, 11.5f, t.textDim);
 }
 
-void Spark(Canvas& c, const D2D1_RECT_F& r, const std::vector<double>& pts, Color ink) { // a line with its area fading out under it
+void Spark(Canvas& c, const D2D1_RECT_F& r, const std::vector<double>& pts, Color ink, double span = 0) { // a line with its area fading out under it; span: its scale covers at least this much
     if (pts.size() < 2 || Width(r) < 8 || Height(r) < 8) return;
     double lo = pts[0], hi = pts[0];
     for (double p : pts) lo = (std::min)(lo, p), hi = (std::max)(hi, p);
+    if (hi - lo < span) lo = (lo + hi - span) / 2, hi = lo + span;
     if (hi - lo < 1e-9) hi = lo + 1;
     float step = Width(r) / (float)(pts.size() - 1), rise = Height(r) - kSparkEnd;
     auto at = [&](size_t i) { return D2D1_POINT_2F{r.left + step * i, r.bottom - rise * (float)((pts[i] - lo) / (hi - lo))}; };
@@ -698,39 +707,132 @@ void DrawClock(Canvas& c, const Theme& t, const std::string& key, const Meta& m,
     }
 }
 
+bool SunTimes(int& up, int& down) { // today's, in minutes; false: not known, or none today
+    const sys::Wx& wx = sys::LatestWx();
+    if (wx.valid) up = wx.sunrise, down = wx.sunset;
+    else up = 360, down = 1080;
+    return wx.valid ? up >= 0 && down > up : gSampling;
+}
+
+double SunNow(const SYSTEMTIME& st) { // minutes into the day where the forecast is for: a typed city can be zones away
+    const sys::Wx& wx = sys::LatestWx();
+    if (!wx.valid || wx.zoneMin == sys::kNoZone) return st.wHour * 60.0 + st.wMinute;
+    SYSTEMTIME utc;
+    GetSystemTime(&utc);
+    return (utc.wHour * 60 + utc.wMinute + wx.zoneMin + 1440) % 1440;
+}
+
+void DayRows(Canvas& c, const Theme& t, const D2D1_RECT_F& area, int n, const Host& h) { // a day a line: its name, the sky, the chance of rain, and a bar from its low to its high on one shared scale
+    constexpr float kNameEm = 2.8f, kIconEm = 1.9f, kDegEm = 2.4f, kRainEm = 2.9f, kBarH = 5, kBarGap = 8, kBarLeast = 12; // ems of its text size
+    const sys::Wx& wx = sys::LatestWx();
+    float rh = Height(area) / n, size = std::floor((std::clamp)((std::min)(rh * 0.6f, Width(area) / 14), 10.0f, 15.0f));
+    double lo = h.days[0].loC, hi = h.days[0].hiC;
+    bool rain = false;
+    for (int i = 0; i < n; ++i) {
+        lo = (std::min)(lo, h.days[i].loC), hi = (std::max)(hi, h.days[i].hiC);
+        rain = rain || wx.days[i].rainPct > kRainShown;
+    }
+    float iconX = area.left + size * (kNameEm + kIconEm / 2), rainX = area.left + size * (kNameEm + kIconEm), lowX = rainX + (rain ? size * kRainEm : 0), degW = size * kDegEm;
+    float left = lowX + degW + kBarGap, wide = area.right - degW - kBarGap + 2 - left;
+    for (int i = 0; i < n; ++i) {
+        const Host::Day& d = h.days[i];
+        float y = area.top + rh * i, mid = y + rh / 2;
+        SYSTEMTIME ds{(WORD)d.y, (WORD)d.m, 0, (WORD)d.d};
+        c.Text(DateText(ds, L"ddd"), Rect(area.left, y, size * kNameEm, rh), Weight::Medium, size, t.textDim);
+        c.Icon(WxIcon(d.code, true), {iconX, mid}, size * 1.4f, t.accentHi, true);
+        if (wx.days[i].rainPct > kRainShown) c.Text(std::to_wstring(wx.days[i].rainPct) + L"%", Rect(rainX, y, size * kRainEm - 2, rh), Weight::Regular, size - 1, t.accentHi, Align::Center);
+        c.Text(Deg(d.loC, h.fahrenheit), Rect(lowX, y, degW, rh), Weight::Regular, size, t.textDim, Align::Right);
+        c.Text(Deg(d.hiC, h.fahrenheit), Rect(area.right - degW, y, degW, rh), Weight::Semi, size, t.text, Align::Right);
+        if (wide < kBarLeast) continue;
+        float per = wide / (float)(std::max)(1.0, hi - lo), reach = (std::max)(kBarH, (float)(d.hiC - d.loC) * per);
+        c.Fill(Rect(left, mid - kBarH / 2, wide, kBarH), kBarH / 2, t.text.Alpha(0.1f));
+        c.Fill(Rect((std::min)(left + (float)(d.loC - lo) * per, left + wide - reach), mid - kBarH / 2, reach, kBarH), kBarH / 2, t.accentHi);
+    }
+}
+
+void HourCurve(Canvas& c, const Theme& t, const D2D1_RECT_F& r, int n, const Meta& m, const Host& h) { // the temperature as one line, each hour's chance of rain a bar under it
+    const sys::Wx& wx = sys::LatestWx();
+    bool big = IsBig(Height(r));
+    float x = r.left + kPad, room = Width(r) - 2 * kPad, cw = room / n, size = big ? 14.0f : 12.0f, lineH = big ? 20.0f : 15.0f;
+    float top = r.top + kPad - (big ? 0.0f : 3.0f), foot = r.bottom - kPad + (big ? 0.0f : 3.0f) - lineH;
+    if (big) { // room for what's coming in words, and the sky by the hour
+        std::wstring soon = sys::WxSoon(wx, h.h24);
+        Head(c, t, r, m.glyph, soon.empty() ? std::wstring(m.name) : soon, t.accentHi);
+        top += kHeadH + 8;
+    }
+    std::vector<double> temps;
+    float iconH = big ? 28.0f : 0.0f, plot = top + lineH + iconH + 2, barH = (foot - plot) * 0.36f, barFoot = foot - 2;
+    for (int i = 0; i < n; ++i) {
+        float dx = x + cw * i;
+        wchar_t lab[8];
+        swprintf_s(lab, L"%02d", h.hours[i].hour);
+        temps.push_back(h.hours[i].tempC);
+        c.Text(Deg(h.hours[i].tempC, h.fahrenheit), Rect(dx, top, cw, lineH), Weight::Semi, size, t.text, Align::Center);
+        if (big) c.Icon(WxIcon(h.hours[i].code, h.hours[i].day), {dx + cw / 2, top + lineH + iconH / 2}, 20, t.accentHi, true);
+        c.Text(lab, Rect(dx, foot, cw, lineH), Weight::Medium, size - 1.5f, t.textDim, Align::Center);
+        int pct = i < wx.nHours ? (std::min)(wx.hours[i].rainPct, 100) : -1;
+        float bw = (std::min)(cw * 0.5f, 26.0f), bh = barH * pct / 100;
+        if (pct > 0) c.Fill(Rect(dx + (cw - bw) / 2, barFoot - bh, bw, bh), (std::min)(3.0f, bh / 2), t.accent.Alpha(0.55f));
+    }
+    Spark(c, {x + cw / 2, plot, x + room - cw / 2, barFoot - barH - 4}, temps, t.accentHi, kCurveSpan);
+}
+
+void TodayBeside(Canvas& c, const Theme& t, const D2D1_RECT_F& r, float w, const Host& h) { // the sky, the temperature and what it feels like, down the left of the days
+    const sys::Wx& wx = sys::LatestWx();
+    float k = IsBig(Height(r)) ? 1.5f : 1.0f, x = r.left + kPad, mid = (r.top + r.bottom) / 2;
+    c.Icon(WxIcon(h.wxCode, h.wxDay), {x + 13 * k, mid - 24 * k}, 24 * k, t.accentHi, true);
+    c.Text(Deg(h.tempC, h.fahrenheit), Rect(x, mid - 12 * k, w, 34 * k), Weight::Light, 28 * k, t.text);
+    c.Text(wx.feelsC > sys::kNoTemp ? L"Feels " + Deg(wx.feelsC, h.fahrenheit) : std::wstring(WxText(h.wxCode)), Rect(x, mid + 22 * k, w, 15 * k), Weight::Regular, 11 * k, t.textDim);
+}
+
 void DrawWeather(Canvas& c, const Theme& t, const std::string& key, const Meta& m, const D2D1_RECT_F& r, const Host& h, const SYSTEMTIME& st) {
     float w = Width(r), rh = Height(r), mid = (r.top + r.bottom) / 2, cx = (r.left + r.right) / 2, x = r.left + kPad, room = w - 2 * kPad;
     bool big = IsBig(rh);
     if (!h.wxValid && key != "wx.sun") return Stat(c, t, r, m.glyph, m.name, L"--", L"Finding the forecast");
     if (key == "wx.status") {
         float is = big ? 56.0f : 30.0f;
-        Stat(c, t, r, WxIcon(h.wxCode, h.wxDay), h.place.empty() ? std::wstring(m.name) : h.place, Deg(h.tempC, h.fahrenheit), WxText(h.wxCode));
+        const sys::Wx& wx = sys::LatestWx();
+        std::wstring words = WxText(h.wxCode), more[2] = {wx.feelsC > sys::kNoTemp ? L"feels " + Deg(wx.feelsC, h.fahrenheit) : L"", sys::WxSoon(wx, h.h24)};
+        for (const std::wstring& one : more) // what it feels like and what's coming, each where it fits whole
+            if (!one.empty() && c.Measure(words + L"  ·  " + one, Weight::Regular, big ? 13.0f : 11.5f) <= room) words += L"  ·  " + one;
+        Stat(c, t, r, WxIcon(h.wxCode, h.wxDay), h.place.empty() ? std::wstring(m.name) : h.place, Deg(h.tempC, h.fahrenheit), words);
         c.Icon(WxIcon(h.wxCode, h.wxDay), {r.right - kPad - is / 2, big ? r.top + kPad + kHeadH + 8 + 29 : r.bottom - kPad - 28}, is, t.accentHi, true);
         return;
     }
     if (key == "wx.details") {
-        feeds::Series s = Feed("sky");
-        wchar_t wind[32], rain[32];
-        swprintf_s(wind, L"%.0f km/h", s.value);
-        swprintf_s(rain, L"%.1f mm", s.extra);
+        constexpr size_t kSmallRows = 3;
+        const sys::Wx& wx = sys::LatestWx();
         Head(c, t, r, WxIcon(h.wxCode, h.wxDay), m.name, t.accentHi);
         std::vector<std::pair<std::wstring, std::wstring>> rows;
-        rows.push_back({L"Now", Deg(h.tempC, h.fahrenheit)});
+        auto number = [&](const wchar_t* name, const wchar_t* format, double v) { // what the forecast didn't say has no row
+            wchar_t b[32];
+            swprintf_s(b, format, v);
+            if (v >= 0) rows.push_back({name, b});
+        };
+        std::wstring now = Deg(h.tempC, h.fahrenheit);
+        if (wx.feelsC > sys::kNoTemp) {
+            std::wstring both = now + L", feels " + Deg(wx.feelsC, h.fahrenheit);
+            if (!big && c.Measure(both, Weight::Medium, 12) + c.Measure(L"Now", Weight::Regular, 12) + 12 <= room) now = both; // a small tile has three lines: it shares the first
+        }
+        rows.push_back({L"Now", now});
+        if (big && wx.feelsC > sys::kNoTemp) rows.push_back({L"Feels like", Deg(wx.feelsC, h.fahrenheit)});
         rows.push_back({L"Range", Deg(h.lowC, h.fahrenheit) + L" – " + Deg(h.highC, h.fahrenheit)});
-        if (s.ok) rows.push_back({L"Wind", wind}), rows.push_back({L"Rain", rain});
-        if (!big && rows.size() > 3) rows.pop_back();
+        number(L"Wind", L"%.0f km/h", wx.windKmh);
+        number(L"Rain", L"%.1f mm", wx.rainMm);
+        if (big) number(L"Humidity", L"%.0f%%", wx.humidity), number(L"UV index", L"%.0f", wx.uvMax);
+        if (!big && rows.size() > kSmallRows) rows.resize(kSmallRows);
         Rows(c, t, {x, r.top + kPad + kHeadH + 2, r.right - kPad, r.bottom - kPad + 2}, rows, big ? 15.0f : 12);
         return;
     }
     if (key == "wx.sun") {
-        feeds::Series s = Feed("sky");
-        if (!s.ok || s.points.size() < 2 || s.points[0] < 0) return Stat(c, t, r, glyph::ClearDay, m.name, L"--", NotYet(s));
-        auto hm = [](double mins) {
+        int up = 0, down = 0;
+        if (!SunTimes(up, down)) return Stat(c, t, r, glyph::ClearDay, m.name, L"--", sys::LatestWx().valid ? L"No times for today" : L"Finding the forecast");
+        auto hm = [](int mins) {
             wchar_t b[12];
-            swprintf_s(b, L"%02d:%02d", (int)mins / 60, (int)mins % 60);
+            swprintf_s(b, L"%02d:%02d", mins / 60 % 24, mins % 60);
             return std::wstring(b);
         };
-        double nowMin = st.wHour * 60.0 + st.wMinute, k = (nowMin - s.points[0]) / (std::max)(1.0, s.points[1] - s.points[0]);
+        double nowMin = SunNow(st), k = (nowMin - up) / (std::max)(1, down - up);
         float labelH = big ? 20.0f : 16.0f, base = r.bottom - kPad - labelH - 2, rad = (std::min)(room * 0.42f, base - r.top - kPad - 4);
         D2D1_POINT_2F o = {cx, base};
         c.Line({x, base}, {r.right - kPad, base}, t.text.Alpha(0.14f), 1.2f);
@@ -739,15 +841,25 @@ void DrawWeather(Canvas& c, const Theme& t, const std::string& key, const Meta& 
         if (past > 0) c.Arc(o, rad, -kPi, kPi * past, t.accentHi, 2.5f);
         if (k >= 0 && k <= 1) c.Dot({o.x + std::cos(ang) * rad, o.y + std::sin(ang) * rad}, big ? 8.0f : 5.5f, t.accentHi);
         float size = big ? 13.0f : 11.0f;
-        c.Text(hm(s.points[0]), Rect(x, r.bottom - kPad - labelH, room, labelH), Weight::Medium, size, t.textDim);
-        c.Text(hm(s.points[1]), Rect(x, r.bottom - kPad - labelH, room, labelH), Weight::Medium, size, t.textDim, Align::Right);
+        c.Text(hm(up), Rect(x, r.bottom - kPad - labelH, room, labelH), Weight::Medium, size, t.textDim);
+        c.Text(hm(down), Rect(x, r.bottom - kPad - labelH, room, labelH), Weight::Medium, size, t.textDim, Align::Right);
         return;
     }
-    bool hours = key == "wx.hourly", withToday = key == "wx.todayfc"; // rows of hours or days
+    bool hours = key == "wx.hourly", withToday = key == "wx.todayfc"; // hours or days
     int have = hours ? h.nHours : h.nDays, most = (std::max)(2, (int)(room / kCellLeast));
     int n = (std::min)((std::min)(have, hours ? 6 : withToday ? 3 : 4), most - (withToday ? 1 : 0));
     int cells = n + (withToday ? 1 : 0);
     if (cells <= 0) return;
+    if (hours) {
+        if (n > 0) HourCurve(c, t, r, n, m, h);
+        return;
+    }
+    float beside = withToday ? (big ? kBesideBig : kBeside) : 0;
+    if (int rows = (std::min)(have, withToday ? 3 : 4); rows > 0 && room - beside >= kDayRowsFrom) {
+        if (withToday) TodayBeside(c, t, r, beside - 8, h);
+        DayRows(c, t, {x + beside, r.top + kPad - 2, r.right - kPad, r.bottom - kPad + 2}, rows, h);
+        return;
+    }
     float cw = room / cells, k = big ? 1.5f : 1.0f;
     for (int i = 0; i < cells; ++i) {
         float dx = x + cw * (i + 0.5f);
@@ -755,10 +867,6 @@ void DrawWeather(Canvas& c, const Theme& t, const std::string& key, const Meta& 
         int icon;
         if (withToday && i == 0) {
             top = L"Now", val = Deg(h.tempC, h.fahrenheit), icon = WxIcon(h.wxCode, h.wxDay);
-        } else if (hours) {
-            wchar_t lab[8];
-            swprintf_s(lab, L"%02d", h.hours[i].hour);
-            top = lab, val = Deg(h.hours[i].tempC, h.fahrenheit), icon = WxIcon(h.hours[i].code, h.hours[i].day);
         } else {
             const Host::Day& d = h.days[i - (withToday ? 1 : 0)];
             SYSTEMTIME ds{(WORD)d.y, (WORD)d.m, 0, (WORD)d.d};
@@ -775,7 +883,6 @@ void DrawWork(Canvas& c, const Theme& t, const std::string& key, const Meta& m, 
     bool big = IsBig(rh), wide = IsWide(w, rh);
     if (key == "time.timeline") {
         feeds::Screen s = feeds::ScreenTime();
-        feeds::Series sky = Feed("sky");
         Head(c, t, r, m.glyph, Hours(s.today) + L" today", t.accentHi);
         float laneH = big ? 22.0f : 12.0f;
         D2D1_RECT_F lane = Rect(x, mid - laneH / 2 + 5, room, laneH);
@@ -785,8 +892,8 @@ void DrawWork(Canvas& c, const Theme& t, const std::string& key, const Meta& m, 
             if (s.hours[i] > 0) c.Fill(Rect(lane.left + hw * i, lane.top, hw, laneH), 2, t.accent.Alpha(0.25f + 0.75f * (std::min)(1.0f, s.hours[i] / 3600.0f)));
         float nowX = lane.left + room * (st.wHour * 60 + st.wMinute) / 1440;
         c.Line({nowX, lane.top - 4}, {nowX, lane.bottom + 4}, t.text, 1.6f);
-        if (sky.ok && sky.points.size() >= 2 && sky.points[0] >= 0)
-            for (double mins : sky.points) c.Dot({lane.left + room * (float)(mins / 1440), lane.top - 7}, 2.5f, Color::Rgb(0xFACC15));
+        if (int up = 0, down = 0; SunTimes(up, down))
+            for (int mins : {up, down}) c.Dot({lane.left + room * (mins > 1440 ? mins - 1440 : mins) / 1440, lane.top - 7}, 2.5f, Color::Rgb(0xFACC15));
         static const wchar_t* const kMarks[] = {L"00", L"06", L"12", L"18"};
         for (int i = 0; i < 4; ++i) c.Text(kMarks[i], Rect(lane.left + room * i / 4, lane.bottom + 6, 30, 14), Weight::Regular, 10.5f, t.textLow);
     } else if (key == "time.screen") {
@@ -800,7 +907,8 @@ void DrawWork(Canvas& c, const Theme& t, const std::string& key, const Meta& m, 
         double left = state::TimerLeft();
         bool on = state::TimerRunning();
         wchar_t b[16];
-        swprintf_s(b, L"%d:%02d", (int)left / 60, (int)left % 60);
+        if (left >= kHourSec) swprintf_s(b, L"%d:%02d:%02d", (int)left / kHourSec, (int)left / 60 % 60, (int)left % 60); // from an hour up, as a clock
+        else swprintf_s(b, L"%d:%02d", (int)left / 60, (int)left % 60);
         std::wstring sub = on ? L"Click to pause" : left > 0 && left < state::TimerLength() ? L"Paused" : L"Click to start";
         StatOpts o;
         o.ink = on ? t.accentHi : t.textDim;
@@ -856,6 +964,58 @@ void DrawWork(Canvas& c, const Theme& t, const std::string& key, const Meta& m, 
         StatOpts o;
         o.bar = hb.empty() ? 0 : (double)done / hb.size();
         Stat(c, t, r, m.glyph, m.name, std::to_wstring(done) + L" of " + std::to_wstring(hb.size()), L"Today", o);
+    }
+}
+
+Plan gPlan; // the host's, as of the last change
+
+Plan SamplePlan() { // made-up, for the gallery
+    Plan p;
+    p.linked = true;
+    p.title = L"Team meeting", p.when = L"In 8 min", p.span = L"15:00 \u2013 15:30", p.link = L"-";
+    p.rows = {{L"09:30", L"Stand-up", true, false, false}, {L"", L"Send the invoice", false, false, true}, {L"13:00", L"Lunch with Sam", false, false, false}, {L"15:00", L"Team meeting", false, true, false}};
+    return p;
+}
+
+void DrawNext(Canvas& c, const Theme& t, const Meta& m, const D2D1_RECT_F& r) { // what's next, how soon, and a way into its call
+    constexpr float kJoinW = 54, kJoinH = 24;
+    const Plan p = gSampling ? SamplePlan() : gPlan;
+    if (p.title.empty()) return Stat(c, t, r, m.glyph, m.name, p.linked ? L"Free" : L"--", p.linked ? L"Nothing in the next day" : L"No calendar connected");
+    float k = IsBig(Height(r)) ? 1.4f : 1.0f, x = r.left + kPad, room = Width(r) - 2 * kPad, bottom = r.bottom - kPad;
+    Head(c, t, r, m.glyph, m.name, t.accentHi);
+    float words = room;
+    if (!p.link.empty()) {
+        D2D1_RECT_F join = Rect(r.right - kPad - kJoinW * k, bottom - kJoinH * k + 4, kJoinW * k, kJoinH * k);
+        c.Fill(join, Height(join) / 2, t.accent);
+        c.Text(L"Join", join, Weight::Semi, 12 * k, t.onAccent, Align::Center);
+        words -= Width(join) + 8;
+    }
+    std::wstring when = p.when;
+    if (!p.span.empty() && c.Measure(when + L"  \u00B7  " + p.span, Weight::Medium, 12 * k) <= words) when += L"  \u00B7  " + p.span;
+    c.Text(when, Rect(x, bottom - 16 * k, words, 16 * k), Weight::Medium, 12 * k, t.accentHi);
+    FitText(c, p.title, Rect(x, bottom - 46 * k, room, 24 * k), Weight::Semi, 17 * k, 12.5f, t.text);
+}
+
+void DrawAgenda(Canvas& c, const Theme& t, const Meta& m, const D2D1_RECT_F& r, const SYSTEMTIME& st) { // today's, a line each; what's over gives way first
+    const Plan p = gSampling ? SamplePlan() : gPlan;
+    bool big = IsBig(Height(r));
+    float rowH = big ? 26.0f : 21.0f, size = big ? 14.0f : 12.0f, x = r.left + kPad, room = Width(r) - 2 * kPad, y = r.top + kPad + kHeadH + 5;
+    size_t fits = (size_t)(std::max)(1, (int)((r.bottom - kPad + 3 - y) / rowH)), from = 0;
+    while (p.rows.size() - from > fits && p.rows[from].over) ++from;
+    size_t shown = (std::min)(fits, p.rows.size() - from), more = p.rows.size() - from - shown;
+    Head(c, t, r, m.glyph, DateText(st, L"dddd d MMMM"), t.accentHi, more ? 34.0f : 0.0f);
+    if (more) c.Text(L"+" + std::to_wstring(more), Rect(x, r.top + kPad, room, kHeadH), Weight::Medium, 11.5f, t.textDim, Align::Right);
+    if (p.rows.empty()) return c.Text(p.linked ? L"Nothing today" : L"No calendar connected", Rect(x, y, room, rowH), Weight::Regular, size, t.textDim);
+    float timeW = 0;
+    for (size_t i = from; i < from + shown; ++i) timeW = (std::max)(timeW, p.rows[i].todo ? size + 4 : c.Measure(p.rows[i].time, Weight::Medium, size - 0.5f));
+    for (size_t i = from; i < from + shown; ++i, y += rowH) {
+        const Plan::Row& one = p.rows[i];
+        Color ink = one.over ? t.textLow : t.text;
+        if (one.todo) c.Icon(one.over ? glyph::BoxOn : glyph::Box, {x + size / 2 + 1, y + rowH / 2}, size + 2, one.over ? t.textLow : t.accentHi, one.over);
+        else c.Text(one.time, Rect(x, y, timeW + 2, rowH), Weight::Medium, size - 0.5f, one.over ? t.textLow : t.accentHi);
+        float left = x + timeW + 10, right = x + room - (one.call ? size + 8 : 0);
+        c.Text(one.title, Rect(left, y, right - left, rowH), Weight::Regular, size, ink);
+        if (one.call) c.Icon(glyph::Meeting, {x + room - size / 2 - 1, y + rowH / 2}, size + 2, one.over ? t.textLow : t.textDim, true);
     }
 }
 
@@ -1043,6 +1203,14 @@ void DrawOnline(Canvas& c, const Theme& t, int kind, const std::string& key, con
 
 void Sampling(bool on) { gSampling = on; }
 
+void SetPlan(Plan p) { gPlan = std::move(p); }
+
+bool JoinPlan() {
+    if (gPlan.link.empty()) return false;
+    sys::OpenUri(gPlan.link.c_str());
+    return true;
+}
+
 bool Wheel(int kind, float notches) {
     if (kind < 0 || kind >= kKinds || strcmp(kAll[kind].key, "sport.scores") != 0) return false;
     int most = (std::max)(0, scoresCount - scoresRows);
@@ -1127,6 +1295,8 @@ void Draw(Canvas& c, const Theme& t, int kind, int, const D2D1_RECT_F& r, const 
     if (key.rfind("media.", 0) == 0) return DrawMediaFace(c, t, key, r, h);
     if (key.rfind("money.", 0) == 0 && key != "money.metric") return MoneyFace(c, t, kind, r);
     if (key == "money.metric" || key.rfind("stock.", 0) == 0 || key.rfind("web.", 0) == 0 || key.rfind("social.", 0) == 0) return DrawOnline(c, t, kind, key, m, r);
+    if (key == "cal.next") return DrawNext(c, t, m, r);
+    if (key == "cal.agenda") return DrawAgenda(c, t, m, r, st);
     if (key == "sport.scores") return DrawSports(c, t, m, r);
     if (key == "sport.fixtures") return DrawFixtures(c, t, m, r);
     if (key == "files.websearch") {
@@ -1157,7 +1327,6 @@ std::vector<std::string> Feeds(const std::vector<int>& kinds) {
         const Meta& m = kAll[k];
         std::string key = m.key;
         if (m.feed) add(m.feed);
-        if (key == "time.timeline") add("sky");
         if (key == "money.total")
             for (const char* id : {"stripe", "polar", "dodo", "shopify", "lemon", "paddle", "gumroad"}) {
                 std::string base = std::string(id) + ".key";
@@ -1196,6 +1365,11 @@ int NextMs(const std::vector<int>& kinds, const Host& h) {
         if (k < 0 || k >= kKinds) continue;
         std::string key = kAll[k].key;
         if (key.rfind("clock.", 0) == 0 || key.rfind("prog.", 0) == 0) soon(toMinute);
+        if (key.rfind("cal.", 0) == 0) { // the countdown's next minute, or something beginning or ending
+            constexpr long long kMostSec = 3600;
+            long long left = gPlan.turns - (long long)std::time(nullptr);
+            soon(left > 0 ? (int)((std::min)(left, kMostSec) * 1000) + 20 : toMinute);
+        }
         if (key == "clock.digital" && h.cards) soon(1000 - st.wMilliseconds + 20);
         if (key == "time.stopwatch" && state::WatchRunning()) soon(1000);
         if (key == "time.timer" && state::TimerRunning()) soon(1000);

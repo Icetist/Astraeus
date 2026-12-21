@@ -26,7 +26,7 @@ template <class F> void EachKept(const Edit& e, F f) { // every kept stretch ins
 bool Edit::operator==(const Edit& o) const {
     if (!Near(from, o.from) || !Near(to, o.to) || shape != o.shape || frameX != o.frameX || frameY != o.frameY || clean != o.clean || even != o.even || game != o.game ||
         voice != o.voice || music != o.music || song != o.song || !Near(songAt, o.songAt) || pieces.size() != o.pieces.size() || voices.size() != o.voices.size() ||
-        fit != o.fit || moving != o.moving || spots.size() != o.spots.size() || cleanAmt != o.cleanAmt || zoom != o.zoom || angle != o.angle)
+        fit != o.fit || moving != o.moving || spots.size() != o.spots.size() || cleanAmt != o.cleanAmt || zoom != o.zoom || angle != o.angle || exact != o.exact)
         return false;
     for (size_t i = 0; i < spots.size(); ++i)
         if (!Near(spots[i].at, o.spots[i].at) || spots[i].x != o.spots[i].x || spots[i].y != o.spots[i].y || spots[i].zoom != o.spots[i].zoom ||
@@ -121,6 +121,10 @@ void OutSize(int shape, int w, int h, int& ow, int& oh) {
     float src = (float)w / (std::max)(h, 1), a = Aspect(shape, src);
     if (a < src) oh = h, ow = (int)std::lround(h * a);
     else ow = w, oh = (int)std::lround(w / a);
+    if (shape != kWide && kPostSide) { // the size it's posted at: shown as it is, not stretched by the site
+        ow = (int)(std::min)((double)kPostSide, (std::min)(ow, oh) * kPostGrow) & ~1;
+        oh = (int)std::lround(ow / a);
+    }
     ow &= ~1, oh &= ~1; // the encoder takes even sizes
 }
 
@@ -203,14 +207,15 @@ bool Transformed(const Edit& e) {
 
 bool SoundWork(const Edit& e) { return e.clean || e.even || e.game != 1 || !e.song.empty() || !e.voices.empty(); }
 
-bool Reworked(const Edit& e) {
-    if (Transformed(e) || SoundWork(e)) return true;
+bool Retimed(const Edit& e) {
     bool more = false;
     EachKept(e, [&](double, double, float s) { return !(more = s != 1); });
     for (const Piece& p : e.pieces)
         if (p.cut && p.to > e.from && p.from < e.to) more = true;
     return more;
 }
+
+bool Reworked(const Edit& e) { return Transformed(e) || Retimed(e) || SoundWork(e) || (e.exact && e.from > kSame); } // an exact start is made again from that picture: a copy starts on a keyframe
 
 bool Trimmed(const Edit& e, double len) { return e.from > 0.05 || e.to < len - 0.05; }
 

@@ -1,7 +1,9 @@
 // The capture overlay. Every monitor is caught first, all in the same instant, then each gets a window showing its frozen
 // picture: nothing on screen moves while an area is picked, so a menu or a tooltip stays put to be caught. Around what's
 // lit the rest dims; a loupe shows the pixels under the mouse and their colour, and a region stays adjustable by its
-// handles until it's taken. One device draws every monitor's window, each at its own dpi.
+// handles until it's taken. An arrow, a highlight, a step or a cover can be put on it first. One device draws every
+// monitor's window, each at its own dpi. The picture is put on the screen once and never drawn again: whatever moves is on
+// a clear surface over it, and of that only the parts that changed are drawn, on the screens where something did.
 #include "shot_overlay.h"
 
 #include <d2d1_1helper.h>
@@ -11,10 +13,14 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <cwchar>
+#include <functional>
 #include <thread>
+#include <utility>
 
 #include "glyphs.h"
+#include "sys.h"
 
 namespace {
 
@@ -23,8 +29,10 @@ constexpr float kDim = 0.48f; // what isn't lit, darkened this much
 constexpr float kBracket = 16, kBracketW = 3; // the lit area's corner marks
 constexpr float kHandleR = 5.5f, kHandleHit = 11; // a region's handles
 constexpr int kLoupeCells = 15; // pixels across the loupe, the middle one the mouse's
-constexpr float kLoupeCell = 9, kLoupeGap = 22, kLoupeInfoH = 40, kLoupeR = 14;
+constexpr float kLoupeCell = 9, kLoupeGap = 22, kLoupeInfoH = 40, kLoupeR = 14, kLoupeRim = 3;
 constexpr float kBarH = 46, kBarTop = 22, kBarItemW = 98, kBarClose = 46, kBarR = 23, kBarPad = 5;
+constexpr float kBarLast = 46; // the last area's tile
+constexpr float kDropH = 4; // a bar's shadow, below it
 constexpr float kHintH = 28, kHintGap = 10;
 constexpr float kActH = 38, kActW = 98, kActGap = 8, kActDrop = 12;
 constexpr float kToolW = 40, kToolH = 48, kToolPad = 4, kToolSep = 9, kToolIcon = 19; // a shot's toolbar at the region's corner
@@ -38,23 +46,83 @@ constexpr bool kScrollReady = true; // the scrolling capture: its button, l, and
 constexpr size_t kScrollWindows = 12; // the windows in front searched for what scrolls; the rest are hidden behind them
 constexpr LONG kMinScrollPx = 64; // smaller than this either way: a dropdown or a spinner, not a page
 constexpr UINT kFoundMsg = WM_APP + 1; // a window's search finished: drawn again, so it lights up under a mouse that stands still
-enum Btn { kBtnRegion = 0, kBtnWindow, kBtnScreen, kBtnClose = 10, kBtnTake = 20, kBtnCancel, kBtnAct = 30 }; // kBtnAct + a shot's Act
+constexpr int kBtnLast = 9, kBtnClose = 10, kBtnTake = 20, kBtnCancel = 21, kBtnAct = 30, kBtnMark = 40, kBtnSolid = 90, kBtnWords = 100; // below them the modes. kBtnAct + a shot's Act, kBtnMark + a place in kMarkKinds; solid: a bar's own ground, which takes a click and does nothing
+constexpr int kMarkKinds[] = {shot::kArrow, shot::kMarker, shot::kNumber, shot::kCover};
+constexpr int kMarkTiles = (int)std::size(kMarkKinds);
+struct ActTile {
+    int id;
+    const wchar_t* tip;
+};
+constexpr ActTile kActTiles[] = {{kBtnAct + ShotOverlay::kActKeep, L"Copy and save  ·  Enter"}, {kBtnAct + ShotOverlay::kActCopy, L"Copy only  ·  Ctrl+C"}, {kBtnAct + ShotOverlay::kActSave, L"Save only  ·  Ctrl+S"},
+                                 {kBtnAct + ShotOverlay::kActEdit, L"Edit  ·  E"}, {kBtnAct + ShotOverlay::kActText, L"Copy the text  ·  T"}, {kBtnAct + ShotOverlay::kActScroll, L"Scrolling capture  ·  L"},
+                                 {kBtnMark, L"Arrow  ·  A"}, {kBtnMark + 1, L"Highlighter  ·  H"}, {kBtnMark + 2, L"Step  ·  N"}, {kBtnMark + 3, L"Cover  ·  K"}, {kBtnCancel, L"Cancel  ·  Esc"}};
+constexpr int kMainTiles = (int)std::size(kActTiles) - kMarkTiles - 1 - (kScrollReady ? 0 : 1);
+constexpr uint32_t kMarkInk = 0xFF453A, kMarkerInk = 0xFFD60A, kCoverInk = 0x1C1C1E; // red, yellow and near black, from the editor's palette: other colours are picked there
+constexpr float kMarkW = 6, kStepR = 18; // the editor's middle sizes, and below them how it fits them to a picture: one drawn here looks the same there
+constexpr float kUsual = 1200, kLongest = 2, kUnitMin = 0.6f, kUnitMax = 3;
+constexpr float kMinMark = 3; // pixels: a shorter drag was a click
+constexpr LONG kUnderGrid = 256; // what lies under the highlights is copied out in steps of this
+constexpr int kSides = 8; // a region's handles
+constexpr uint64_t kKeyMix = 1099511628211ull; // a prime: what each tile shows, folded into one number
+constexpr size_t kMostHarm = 10; // parts drawn one by one; more than this and it's one part round them all
+constexpr float kMergeLoss = 1.25f; // two parts become one when that's at most this much more to draw
+const wchar_t* const kLastVal = L"ShotArea"; // the last region, kept for the next time
 
-void ToolIcon(Canvas& c, int act, D2D1_POINT_2F o, Color ink) { // the toolbar's marks; scroll and text are drawn, the font's subset has neither
+bool Same(Color a, Color b) { return a.r == b.r && a.g == b.g && a.b == b.b && a.a == b.a; }
+
+D2D1_POINT_2F HandleOf(const D2D1_RECT_F& r, int i) { // round from the top left
+    constexpr float kX[kSides] = {0, 0.5f, 1, 1, 1, 0.5f, 0, 0}, kY[kSides] = {0, 0, 0, 0.5f, 1, 1, 1, 0.5f};
+    return {r.left + (r.right - r.left) * kX[i], r.top + (r.bottom - r.top) * kY[i]};
+}
+
+float Area(const RECT& r) { return (float)(r.right - r.left) * (float)(r.bottom - r.top); }
+
+void AddRect(std::vector<RECT>& to, const RECT& r) { // a part to draw: joined to one it nearly shares, so a loupe that moved a little is one, and the crosshair's two lines never become the whole screen
+    for (RECT& has : to) {
+        RECT both{};
+        UnionRect(&both, &has, &r);
+        if (Area(both) <= (Area(has) + Area(r)) * kMergeLoss) {
+            has = both;
+            return;
+        }
+    }
+    to.push_back(r);
+    if (to.size() <= kMostHarm) return;
+    RECT all = to[0];
+    for (const RECT& one : to) {
+        const RECT so = all;
+        UnionRect(&all, &so, &one);
+    }
+    to = {all};
+}
+
+RECT ReadArea() {
+    RECT r{};
+    const std::wstring s = sys::ReadText(kLastVal);
+    return swscanf_s(s.c_str(), L"%ld,%ld,%ld,%ld", &r.left, &r.top, &r.right, &r.bottom) == 4 ? r : RECT{};
+}
+
+void SaveArea(const RECT& r) {
+    wchar_t s[64];
+    swprintf_s(s, L"%ld,%ld,%ld,%ld", r.left, r.top, r.right, r.bottom);
+    sys::SaveText(kLastVal, s);
+}
+
+void ToolIcon(Canvas& c, int id, D2D1_POINT_2F o, Color ink) { // a tile's, by its button; most are drawn, the font's subset hasn't got them
     float s = kToolIcon, h = s / 2;
-    switch (act) {
-    case ShotOverlay::kActKeep: c.Icon(glyph::Check, o, s + 2, ink); break;
-    case ShotOverlay::kActCopy: c.Icon(glyph::Copy, o, s, ink); break;
-    case ShotOverlay::kActSave: c.Icon(glyph::Drop, o, s, ink); break;
-    case ShotOverlay::kActEdit: c.Icon(glyph::Edit, o, s, ink); break;
-    case ShotOverlay::kActText: { // a t over two lines of words
+    switch (id) {
+    case kBtnAct + ShotOverlay::kActKeep: c.Icon(glyph::Check, o, s + 2, ink); break;
+    case kBtnAct + ShotOverlay::kActCopy: c.Icon(glyph::Copy, o, s, ink); break;
+    case kBtnAct + ShotOverlay::kActSave: c.Icon(glyph::Drop, o, s, ink); break;
+    case kBtnAct + ShotOverlay::kActEdit: c.Icon(glyph::Edit, o, s, ink); break;
+    case kBtnAct + ShotOverlay::kActText: { // a t over two lines of words
         c.Line({o.x - h * 0.7f, o.y - h * 0.75f}, {o.x + h * 0.7f, o.y - h * 0.75f}, ink, kStroke);
         c.Line({o.x, o.y - h * 0.75f}, {o.x, o.y + h * 0.2f}, ink, kStroke);
         c.Line({o.x - h * 0.8f, o.y + h * 0.5f}, {o.x + h * 0.8f, o.y + h * 0.5f}, ink, kStroke * 0.8f);
         c.Line({o.x - h * 0.8f, o.y + h * 0.85f}, {o.x + h * 0.3f, o.y + h * 0.85f}, ink, kStroke * 0.8f);
         break;
     }
-    case ShotOverlay::kActScroll: { // a page running on past its frame, an arrow down it
+    case kBtnAct + ShotOverlay::kActScroll: { // a page running on past its frame, an arrow down it
         D2D1_RECT_F r = {o.x - h * 0.62f, o.y - h * 0.9f, o.x + h * 0.62f, o.y + h * 0.35f};
         c.Stroke(r, 2, ink, kStroke);
         c.Line({o.x, o.y - h * 0.5f}, {o.x, o.y + h * 0.95f}, ink, kStroke);
@@ -62,6 +130,20 @@ void ToolIcon(Canvas& c, int act, D2D1_POINT_2F o, Color ink) { // the toolbar's
         c.Line({o.x + h * 0.35f, o.y + h * 0.6f}, {o.x, o.y + h * 0.95f}, ink, kStroke);
         break;
     }
+    case kBtnMark: // an arrow
+        c.Line({o.x - h * 0.8f, o.y + h * 0.8f}, {o.x + h * 0.75f, o.y - h * 0.75f}, ink, kStroke);
+        c.Line({o.x + h * 0.8f, o.y - h * 0.8f}, {o.x + h * 0.8f, o.y - h * 0.05f}, ink, kStroke);
+        c.Line({o.x + h * 0.8f, o.y - h * 0.8f}, {o.x + h * 0.05f, o.y - h * 0.8f}, ink, kStroke);
+        break;
+    case kBtnMark + 1: // a highlighter's stroke over a line
+        c.Line({o.x - h * 0.7f, o.y + h * 0.3f}, {o.x + h * 0.7f, o.y - h * 0.3f}, ink.Alpha(0.55f), s * 0.36f);
+        c.Line({o.x - h * 0.9f, o.y + h * 0.95f}, {o.x + h * 0.9f, o.y + h * 0.95f}, ink, kStroke);
+        break;
+    case kBtnMark + 2: // a numbered step
+        c.Ring(o, h * 0.9f, ink, kStroke);
+        c.Text(L"1", {o.x - h, o.y - h, o.x + h, o.y + h}, Weight::Semi, s * 0.7f, ink, Align::Center);
+        break;
+    case kBtnMark + 3: c.Fill({o.x - h * 0.9f, o.y - h * 0.6f, o.x + h * 0.9f, o.y + h * 0.6f}, 2.5f, ink); break; // a cover
     default: c.Icon(glyph::Close, o, s - 2, ink); break;
     }
 }
@@ -69,7 +151,7 @@ void ToolIcon(Canvas& c, int act, D2D1_POINT_2F o, Color ink) { // the toolbar's
 RECT Norm(POINT a, POINT b) { return {(std::min)(a.x, b.x), (std::min)(a.y, b.y), (std::max)(a.x, b.x), (std::max)(a.y, b.y)}; }
 bool In(const D2D1_RECT_F& r, D2D1_POINT_2F p) { return p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom; }
 
-void ModeIcon(Canvas& c, int mode, D2D1_POINT_2F o, float s, Color ink) { // drawn, as the font's subset has none of these
+void ModeIcon(Canvas& c, int mode, D2D1_POINT_2F o, float s, Color ink, bool dot = true) { // drawn, as the font's subset has none of these
     float h = s / 2;
     if (mode == ShotOverlay::kRegion) { // corner marks round a dot
         float k = s * 0.3f;
@@ -78,7 +160,7 @@ void ModeIcon(Canvas& c, int mode, D2D1_POINT_2F o, float s, Color ink) { // dra
         c.Line({br.x, tl.y}, {br.x - k, tl.y}, ink, kStroke), c.Line({br.x, tl.y}, {br.x, tl.y + k}, ink, kStroke);
         c.Line({tl.x, br.y}, {tl.x + k, br.y}, ink, kStroke), c.Line({tl.x, br.y}, {tl.x, br.y - k}, ink, kStroke);
         c.Line(br, {br.x - k, br.y}, ink, kStroke), c.Line(br, {br.x, br.y - k}, ink, kStroke);
-        c.Dot(o, 1.6f, ink);
+        if (dot) c.Dot(o, 1.6f, ink);
     } else if (mode == ShotOverlay::kWindow) { // a window with its title bar
         D2D1_RECT_F r = {o.x - h, o.y - h * 0.78f, o.x + h, o.y + h * 0.78f};
         c.Stroke(r, 3, ink, kStroke);
@@ -105,6 +187,8 @@ ShotOverlay::ShotOverlay(std::vector<sys::grab::Screen> screens, int u, int m, b
     }();
     if (!registered || screens.empty() || !MakeDev()) return;
     GetCursorPos(&mouse);
+    last = ReadArea();
+    const bool reader = sys::ReadNum(L"A11yReader", 1) != 0;
     for (auto& s : screens) {
         Pane p;
         p.mon = s.mon, p.rc = s.rc, p.pic = std::move(s.pic);
@@ -120,17 +204,26 @@ ShotOverlay::ShotOverlay(std::vector<sys::grab::Screen> screens, int u, int m, b
             panes.clear();
             return;
         }
-    for (auto& p : panes) ShowWindow(p.hwnd, SW_SHOWNOACTIVATE);
+    for (auto& p : panes) {
+        p.access = std::make_unique<Access>();
+        p.access->Attach(p.hwnd, L"Astraeus capture");
+        p.access->Enable(reader);
+        ShowWindow(p.hwnd, SW_SHOWNOACTIVATE); // the frozen picture is on it already
+    }
     if (use == kShot && kScrollReady) FindScrollers();
     int at = PaneAt(mouse);
     if (at >= 0) SetForegroundWindow(panes[(size_t)at].hwnd); // the keys work at once: esc, enter, space
 }
 
 ShotOverlay::~ShotOverlay() {
+    painter.reset();
     canvas.reset();
+    under.Reset(), loupe.Reset();
+    if (ctx) ctx->SetTarget(nullptr);
     for (auto& p : panes) {
-        p.shot.Reset(), p.back.Reset(), p.visual.Reset(), p.target.Reset(), p.swap.Reset();
+        p.back.Reset(), p.frozen.Reset(), p.still.Reset(), p.over.Reset(), p.root.Reset(), p.target.Reset(), p.swap.Reset();
         if (p.wait) CloseHandle(p.wait);
+        p.access.reset(); // while its window is still there
         if (p.hwnd) DestroyWindow(p.hwnd);
     }
     ctx.Reset(), dcomp.Reset();
@@ -167,20 +260,33 @@ bool ShotOverlay::MakePane(Pane& p) {
     d.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
     d.BufferCount = 2;
     d.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
-    d.AlphaMode = DXGI_ALPHA_MODE_IGNORE; // the frozen picture covers every pixel
+    d.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED; // clear: the frozen picture is under it
     d.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
     if (FAILED(factory->CreateSwapChainForComposition(d3d.Get(), &d, nullptr, &sc)) || FAILED(sc.As(&p.swap))) return false;
     p.swap->SetMaximumFrameLatency(1);
     p.wait = p.swap->GetFrameLatencyWaitableObject();
-    float dpi = 96 * p.scale;
-    D2D1_BITMAP_PROPERTIES1 bp = D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), dpi, dpi);
+    const D2D1_BITMAP_PROPERTIES1 bp = D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96, 96);
     if (FAILED(p.swap->GetBuffer(0, IID_PPV_ARGS(&surface))) || FAILED(ctx->CreateBitmapFromDxgiSurface(surface.Get(), &bp, &p.back))) return false;
-    if (FAILED(dcomp->CreateTargetForHwnd(p.hwnd, TRUE, &p.target)) || FAILED(dcomp->CreateVisual(&p.visual)) || FAILED(p.visual->SetContent(p.swap.Get())) ||
-        FAILED(p.target->SetRoot(p.visual.Get())))
+    if (FAILED(dcomp->CreateTargetForHwnd(p.hwnd, TRUE, &p.target)) || FAILED(dcomp->CreateVisual(&p.root)) || FAILED(dcomp->CreateVisual(&p.still)) || FAILED(dcomp->CreateVisual(&p.over)) ||
+        !Freeze(p) || FAILED(p.still->SetContent(p.frozen.Get())) || FAILED(p.over->SetContent(p.swap.Get())) || FAILED(p.root->AddVisual(p.still.Get(), TRUE, nullptr)) ||
+        FAILED(p.root->AddVisual(p.over.Get(), TRUE, p.still.Get())) || FAILED(p.target->SetRoot(p.root.Get())))
         return false;
-    D2D1_BITMAP_PROPERTIES pic = D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), dpi, dpi); // one picture pixel to one screen pixel
-    if (p.pic.Empty() || FAILED(ctx->CreateBitmap({p.pic.w, p.pic.h}, p.pic.px.data(), p.pic.w * 4, pic, &p.shot))) return false;
     return SUCCEEDED(dcomp->Commit());
+}
+
+bool ShotOverlay::Freeze(Pane& p) { // one buffer, filled once: it costs half of what a swapchain would, and nothing after this
+    if (p.pic.Empty()) return false;
+    ComPtr<ID3D11Texture2D> tex;
+    ComPtr<ID3D11DeviceContext> now;
+    POINT at{}; // windows may hand out a corner of a larger one
+    if (FAILED(dcomp->CreateSurface(p.pic.w, p.pic.h, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_IGNORE, &p.frozen)) && // it covers every pixel: nothing behind it to blend with
+        FAILED(dcomp->CreateSurface(p.pic.w, p.pic.h, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED, &p.frozen)))
+        return false;
+    if (FAILED(p.frozen->BeginDraw(nullptr, IID_PPV_ARGS(&tex), &at))) return false;
+    d3d->GetImmediateContext(&now);
+    const D3D11_BOX box = {(UINT)at.x, (UINT)at.y, 0, (UINT)at.x + p.pic.w, (UINT)at.y + p.pic.h, 1};
+    now->UpdateSubresource(tex.Get(), 0, &box, p.pic.px.data(), p.pic.w * 4, 0);
+    return SUCCEEDED(p.frozen->EndDraw());
 }
 
 void ShotOverlay::FindWindows() { // what a click in window mode can take, front to back, as they look on screen
@@ -326,6 +432,8 @@ void ShotOverlay::Nudge(int dx, int dy) { // the arrows move the mouse a pixel: 
 
 void ShotOverlay::Finish(bool take, int act) {
     if (done) return; // a key pressed again before the overlay went: the first answer stands
+    if (take) EndMark(); // one still being drawn counts
+    drag = kDragNone;
     done = true;
     if (!take) return;
     result.ok = true, result.mode = mode, result.act = act;
@@ -364,15 +472,23 @@ void ShotOverlay::Finish(bool take, int act) {
         return;
     }
     if (mode == kScreen) {
-        const Pane& p = panes[(size_t)(std::max)(at, 0)];
+        Pane& p = panes[(size_t)(std::max)(at, 0)];
         result.rc = p.rc, result.mon = p.mon;
-        if (use == kShot) result.pic = p.pic;
+        if (use == kShot) result.pic = std::exchange(p.pic, {}); // handed over, not copied. its size goes to nothing with it: a colour key pressed before the overlay goes finds no pixels
         return;
     }
     POINT mid = {(region.left + region.right) / 2, (region.top + region.bottom) / 2};
     const Pane& p = panes[(size_t)(std::max)(0, PaneAt(mid))];
     result.rc = region, result.mon = p.mon;
-    if (use == kShot) result.pic = sys::grab::Crop(p.pic, {region.left - p.rc.left, region.top - p.rc.top, region.right - p.rc.left, region.bottom - p.rc.top});
+    SaveArea(region);
+    if (use != kShot) return;
+    const RECT in = {region.left - p.rc.left, region.top - p.rc.top, region.right - p.rc.left, region.bottom - p.rc.top};
+    result.pic = sys::grab::Crop(p.pic, in);
+    for (const auto& m : marks) {
+        shot::Mark moved = *m;
+        for (D2D1_POINT_2F& q : moved.pts) q.x -= (float)in.left, q.y -= (float)in.top; // into the picture's own pixels
+        result.marks.push_back(std::make_shared<const shot::Mark>(std::move(moved)));
+    }
 }
 
 LRESULT CALLBACK ShotOverlay::Proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
@@ -385,6 +501,7 @@ LRESULT ShotOverlay::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_MOUSEMOVE:
         GetCursorPos(&mouse);
+        if (down) DragMark(mouse); // now, not at the next frame: a highlight keeps every point
         dirty = true;
         return 0;
     case WM_LBUTTONDOWN:
@@ -395,14 +512,19 @@ LRESULT ShotOverlay::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         dirty = true;
         return 0;
     case WM_LBUTTONUP:
-        ReleaseCapture();
         GetCursorPos(&mouse);
+        down = false, released = true; // before the capture goes: losing it is heard of as well
+        ReleaseCapture();
+        dirty = true;
+        return 0;
+    case WM_CAPTURECHANGED: // the mouse taken away mid-drag counts as letting go
+        if (!down || reinterpret_cast<HWND>(lp) == h) return 0;
         down = false, released = true;
         dirty = true;
         return 0;
     case WM_LBUTTONDBLCLK: // inside a region: copied and saved at once; anywhere else it's a press like any other
         GetCursorPos(&mouse);
-        if (mode == kRegion && have && PtInRect(&region, mouse)) return Finish(true, use == kShot ? kActKeep : kActCopy), 0;
+        if (mode == kRegion && have && tool == shot::kSelect && hoverBtn < 0 && PtInRect(&region, mouse)) return Finish(true, use == kShot ? kActKeep : kActCopy), 0;
         SetCapture(h);
         pressAt = mouse;
         down = pressed = true;
@@ -411,15 +533,17 @@ LRESULT ShotOverlay::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case kFoundMsg:
         dirty = true;
         return 0;
-    case WM_RBUTTONUP: // a right click steps back: picking what scrolls, the region, then the overlay
+    case WM_RBUTTONUP: // a right click steps back: picking what scrolls, the tool, the region, then the overlay
         if (scrollPick) scrollPick = false;
-        else if (have) have = false, region = {};
+        else if (drag == kDragMark) CancelMark();
+        else if (tool != shot::kSelect) tool = shot::kSelect;
+        else if (have) Leave(), region = {};
         else Finish(false);
         dirty = true;
         return 0;
     case WM_SETCURSOR:
         if (LOWORD(lp) == HTCLIENT) {
-            SetCursor(LoadCursorW(nullptr, scrollPick ? IDC_HAND : mode == kRegion && hoverBtn < 0 ? IDC_CROSS : IDC_ARROW));
+            SetCursor(LoadCursorW(nullptr, Cursor()));
             return TRUE;
         }
         break;
@@ -427,33 +551,50 @@ LRESULT ShotOverlay::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_SYSKEYDOWN: {
         bool ctrl = GetKeyState(VK_CONTROL) < 0;
         dirty = true;
-        bool shot = use == kShot && Ready();
+        const bool lit = use == kShot && Ready(); // there's something to take
+        if ((HIWORD(lp) & KF_REPEAT) && (wp == 'A' || wp == 'H' || wp == 'N' || wp == 'K' || wp == 'L')) return 0; // these turn on and off: held down they'd flicker
+        if (down && (wp == VK_SPACE || wp == 'W' || wp == 'S' || wp == 'L')) return 0; // a press belongs to the mode it began in: letting go must not take something else
         switch (wp) {
         case VK_ESCAPE:
             if (scrollPick) scrollPick = false; // back to picking as before
+            else if (drag == kDragMark) CancelMark();
+            else if (tool != shot::kSelect) tool = shot::kSelect; // the tool is put down first
             else Finish(false);
             break;
         case VK_RETURN: // copied and saved, as the main button; ctrl+enter into the editor
             if (Ready()) Finish(true, use != kShot ? kActCopy : ctrl ? kActEdit : kActKeep);
             break;
-        case VK_SPACE: mode = (mode + 1) % kModes, have = false, drag = 0; break;
+        case VK_SPACE: Leave(), mode = (mode + 1) % kModes, drag = kDragNone; break;
         case 'R': mode = kRegion; break;
-        case 'W': mode = kWindow, have = false; break;
+        case 'W': Leave(), mode = kWindow; break;
         case 'S':
-            if (ctrl && shot) Finish(true, kActSave);
-            else if (!ctrl) mode = kScreen, have = false;
+            if (ctrl && lit) Finish(true, kActSave);
+            else if (!ctrl) Leave(), mode = kScreen;
             break;
         case 'E':
-            if (shot) Finish(true, kActEdit);
+            if (lit) Finish(true, kActEdit);
             break;
         case 'T':
-            if (shot) Finish(true, kActText);
+            if (lit) Finish(true, kActText);
             break;
         case 'L': // only what scrolls lights up; l again goes back
-            if (use == kShot && kScrollReady) scrollPick = !scrollPick, drag = 0;
+            if (use == kShot && kScrollReady) CancelMark(), tool = shot::kSelect, scrollPick = !scrollPick, drag = kDragNone;
             break;
+        case 'A':
+        case 'H':
+        case 'N':
+        case 'K': // a mark's tool, once there's an area to mark; the same key puts it down
+            if (lit && !ctrl && mode == kRegion && !scrollPick && (!drag || drag == kDragMark)) Hold(wp == 'A' ? shot::kArrow : wp == 'H' ? shot::kMarker : wp == 'N' ? shot::kNumber : shot::kCover);
+            break;
+        case 'D':
+            if (!ctrl) SameAgain();
+            break;
+        case 'Z':
+            if (ctrl) Undo();
+            break;
+        case VK_SHIFT: DragMark(mouse); break; // it straightens without another move
         case 'C': // ctrl+c with something lit: copy it; c alone: the colour under the mouse
-            if (ctrl && shot) {
+            if (ctrl && lit) {
                 Finish(true, kActCopy);
                 break;
             }
@@ -485,6 +626,23 @@ LRESULT ShotOverlay::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         }
         return 0;
     }
+    case WM_KEYUP:
+        if (wp == VK_SHIFT) DragMark(mouse);
+        return 0;
+    case Access::kMsg:
+        for (const Pane& p : panes) {
+            uint32_t id = 0;
+            float value = 0;
+            if (p.hwnd == h && p.access && p.access->Request(wp, lp, id, value) == Access::kFire && id) fired = (int)id - 1;
+        }
+        dirty = true;
+        return 0;
+    case WM_GETOBJECT:
+        for (const Pane& p : panes) {
+            LRESULT out = 0;
+            if (p.hwnd == h && p.access && p.access->OnGetObject(wp, lp, out)) return out;
+        }
+        break;
     case WM_CLOSE:
         Finish(false);
         return 0;
@@ -492,216 +650,617 @@ LRESULT ShotOverlay::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(h, msg, wp, lp);
 }
 
-bool ShotOverlay::Button(const D2D1_RECT_F& r, int id) {
-    btnsNow.push_back({r, id + (int)drawing * kPaneIds});
-    return clickBtn == id + (int)drawing * kPaneIds;
+// ---- the marks
+
+int ShotOverlay::Home() const { return (std::max)(0, PaneAt({(region.left + region.right) / 2, (region.top + region.bottom) / 2})); }
+
+void ShotOverlay::Hold(int kind) {
+    CancelMark();
+    tool = tool == kind ? (int)shot::kSelect : kind;
+    if (tool != shot::kSelect && !painter) painter = std::make_unique<shot::Painter>(ctx.Get(), gfx::D2D(), shot::UiType());
+    dirty = true;
+}
+
+void ShotOverlay::Stir(const shot::Mark& m) {
+    if (m.pts.empty() || !painter) return;
+    const float pad = shot::Reach(m);
+    const D2D1_RECT_F r = Inset(painter->Bounds(m), -pad, -pad);
+    stir = shot::Empty(stir) ? r : D2D1_RECT_F{(std::min)(stir.left, r.left), (std::min)(stir.top, r.top), (std::max)(stir.right, r.right), (std::max)(stir.bottom, r.bottom)};
+}
+
+void ShotOverlay::StartMark(POINT at) {
+    const Pane& p = panes[(size_t)Home()];
+    const float wide = (float)(region.right - region.left), tall = (float)(region.bottom - region.top), a = (std::min)(wide, tall), b = (std::min)((std::max)(wide, tall), a * kLongest);
+    const float unit = p.scale * (std::clamp)(std::sqrt(a * b) / (kUsual * p.scale), kUnitMin, kUnitMax); // a small area gets finer marks
+    draft = {};
+    draft.kind = tool, draft.width = (tool == shot::kNumber ? kStepR : kMarkW) * unit;
+    draft.col = Color::Rgb(tool == shot::kMarker ? kMarkerInk : tool == shot::kCover ? kCoverInk : kMarkInk);
+    const D2D1_POINT_2F q = {(float)(at.x - p.rc.left), (float)(at.y - p.rc.top)};
+    draft.pts.push_back(q);
+    if (tool == shot::kArrow || tool == shot::kCover) draft.pts.push_back(q);
+    drag = kDragMark;
+    Stir(draft);
+}
+
+void ShotOverlay::DragMark(POINT to) {
+    if (drag != kDragMark || draft.pts.empty()) return;
+    const RECT& on = panes[(size_t)Home()].rc;
+    const D2D1_POINT_2F q = {(float)((std::clamp)(to.x, region.left, region.right) - on.left), (float)((std::clamp)(to.y, region.top, region.bottom) - on.top)}; // never past what's taken
+    Stir(draft);
+    if (draft.kind == shot::kMarker) shot::Extend(draft, q, 1);
+    else if (draft.kind == shot::kNumber) draft.pts[0] = q;
+    else draft.pts.back() = GetKeyState(VK_SHIFT) < 0 ? shot::Evened(draft.pts[0], q, draft.kind) : q;
+    Stir(draft);
+    dirty = true;
+}
+
+void ShotOverlay::EndMark() {
+    if (drag != kDragMark) return;
+    const D2D1_RECT_F b = draft.pts.empty() ? D2D1_RECT_F{} : shot::Box(draft.pts.front(), draft.pts.back());
+    const bool went = b.right - b.left >= kMinMark || b.bottom - b.top >= kMinMark, needs = draft.kind == shot::kArrow || draft.kind == shot::kCover;
+    if (needs && !went) return CancelMark(); // a click with an arrow or a cover draws nothing
+    Stir(draft);
+    before.push_back({marks, {}, false});
+    marks.push_back(std::make_shared<const shot::Mark>(std::move(draft)));
+    draft = {};
+    drag = kDragNone;
+    dirty = true;
+}
+
+void ShotOverlay::CancelMark() {
+    if (drag != kDragMark) return;
+    Stir(draft);
+    draft = {};
+    drag = kDragNone;
+    dirty = true;
+}
+
+void ShotOverlay::Undo() {
+    if (drag == kDragMark) return CancelMark();
+    if (drag || before.empty() || scrollPick) return;
+    for (const auto& m : marks) Stir(*m);
+    Before b = std::move(before.back());
+    before.pop_back();
+    marks = std::move(b.marks);
+    if (b.area) region = b.region, have = true, mode = kRegion, under.Reset();
+    dirty = true;
+}
+
+void ShotOverlay::Leave() {
+    CancelMark();
+    if (!marks.empty()) before.push_back({std::move(marks), region, true});
+    marks.clear();
+    under.Reset();
+    tool = shot::kSelect;
+    have = false;
+    dirty = true;
+}
+
+bool ShotOverlay::LastArea(RECT& r) const {
+    if (last.right <= last.left || last.bottom <= last.top) return false;
+    const POINT mid = {last.left + (last.right - last.left) / 2, last.top + (last.bottom - last.top) / 2};
+    for (const Pane& p : panes)
+        if (PtInRect(&p.rc, mid)) return IntersectRect(&r, &last, &p.rc) && r.right - r.left >= kMinRegion && r.bottom - r.top >= kMinRegion;
+    return false;
+}
+
+void ShotOverlay::SameAgain() {
+    RECT r{};
+    if (drag || !LastArea(r)) return;
+    if (!have || !EqualRect(&r, &region)) Leave(); // already there: what's drawn on it stays
+    region = r, have = true;
+    mode = kRegion, scrollPick = false;
+    dirty = true;
+}
+
+// ---- the mouse
+
+void ShotOverlay::Press(int cur) {
+    pressBtn = hoverBtn;
+    if (pressBtn >= 0 || mode != kRegion || scrollPick) return; // outside the buttons: a mark, a handle, a move, or a new region
+    if (have && tool != shot::kSelect) { // beside the area it does nothing: a slip never throws the marks away
+        if (PtInRect(&region, pressAt)) StartMark(pressAt);
+        return;
+    }
+    drag = kDragNew;
+    if (have && cur >= 0) {
+        const Pane& p = panes[(size_t)cur];
+        const D2D1_POINT_2F local = Local(p, pressAt), a = Local(p, {region.left, region.top}), b = Local(p, {region.right, region.bottom});
+        for (int i = 0; i < kSides; ++i) {
+            const D2D1_POINT_2F h = HandleOf({a.x, a.y, b.x, b.y}, i);
+            if (std::hypot(local.x - h.x, local.y - h.y) < kHandleHit) drag = kDragEdge + i;
+        }
+        if (drag == kDragNew && PtInRect(&region, pressAt)) drag = kDragMove;
+    }
+    grabbed = region;
+    if (drag == kDragNew) Leave(), region = {pressAt.x, pressAt.y, pressAt.x, pressAt.y};
+}
+
+void ShotOverlay::Shape() {
+    const RECT& bound = panes[(size_t)(std::max)(PaneAt(pressAt), 0)].rc; // a region stays on the screen it began on
+    const POINT m = {(std::clamp)(mouse.x, bound.left, bound.right), (std::clamp)(mouse.y, bound.top, bound.bottom)};
+    if (drag == kDragNew) {
+        region = Norm(pressAt, m);
+    } else if (drag == kDragMove) {
+        const LONG dx = m.x - pressAt.x, dy = m.y - pressAt.y, wide = grabbed.right - grabbed.left, tall = grabbed.bottom - grabbed.top;
+        const LONG l = (std::clamp)(grabbed.left + dx, bound.left, bound.right - wide), tp = (std::clamp)(grabbed.top + dy, bound.top, bound.bottom - tall);
+        region = {l, tp, l + wide, tp + tall};
+    } else {
+        const int k = drag - kDragEdge;
+        RECT r = grabbed;
+        if (k == 0 || k == 6 || k == 7) r.left = m.x;
+        if (k == 2 || k == 3 || k == 4) r.right = m.x;
+        if (k == 0 || k == 1 || k == 2) r.top = m.y;
+        if (k == 4 || k == 5 || k == 6) r.bottom = m.y;
+        region = Norm({r.left, r.top}, {r.right, r.bottom});
+    }
+}
+
+void ShotOverlay::Release(int cur) {
+    if (pressBtn >= 0 && pressBtn == hoverBtn) fired = pressBtn;
+    if (drag == kDragMark) {
+        DragMark(mouse);
+        EndMark();
+    } else if (drag == kDragNew) {
+        if (region.right - region.left < kMinRegion || region.bottom - region.top < kMinRegion) { // a click, not a drag: the window under it, framed as a region
+            region = {};
+            for (const Spot& s : spots)
+                if (PtInRect(&s.rc, mouse)) {
+                    const RECT& b = panes[(size_t)(std::max)(cur, 0)].rc;
+                    region = {(std::max)(s.rc.left, b.left), (std::max)(s.rc.top, b.top), (std::min)(s.rc.right, b.right), (std::min)(s.rc.bottom, b.bottom)};
+                    break;
+                }
+            have = region.right > region.left;
+        } else {
+            have = true;
+        }
+    } else if (drag) {
+        have = region.right - region.left >= kMinRegion && region.bottom - region.top >= kMinRegion;
+    } else if (pressBtn < 0 && scrollPick) {
+        RECT r;
+        if (ScrollHole(r)) Finish(true, kActScroll); // a click on something that scrolls: its capture starts
+    } else if (pressBtn < 0 && mode != kRegion) {
+        Finish(true); // window and screen: a click takes it
+    }
+    drag = kDragNone;
+    pressBtn = -1;
+}
+
+void ShotOverlay::Click(int id) {
+    if (id >= 0 && id < kModes) Leave(), mode = id, scrollPick = false;
+    else if (id == kBtnClose || id == kBtnCancel) Finish(false);
+    else if (id == kBtnLast) SameAgain();
+    else if (id == kBtnTake) Finish(true);
+    else if (id >= kBtnMark && id < kBtnMark + kMarkTiles) Hold(kMarkKinds[id - kBtnMark]);
+    else if (id == kBtnAct + kActScroll) tool = shot::kSelect, scrollPick = true; // the button picks what scrolls first, as l does
+    else if (id >= kBtnAct && id <= kBtnAct + kActKeep) Finish(true, id - kBtnAct);
+}
+
+LPCWSTR ShotOverlay::Cursor() const {
+    if (scrollPick) return IDC_HAND;
+    if (mode != kRegion || hoverBtn >= 0) return IDC_ARROW;
+    POINT at{};
+    GetCursorPos(&at); // asked for before the move itself is heard of
+    return tool == shot::kSelect || drag == kDragMark || PtInRect(&region, at) ? IDC_CROSS : IDC_ARROW;
+}
+
+// ---- the frame
+
+HANDLE ShotOverlay::Wait() const {
+    asked = -1;
+    if (done || panes.empty() || FAILED(d3d->GetDeviceRemovedReason())) return nullptr; // a lost device never signals: the frame finds out instead
+    const int at = late >= 0 ? late : (std::max)(PaneAt(mouse), 0);
+    const Pane& p = panes[(size_t)at];
+    if (p.ready || !p.wait) return nullptr;
+    asked = at;
+    return p.wait;
+}
+
+bool ShotOverlay::Turn(Pane& p) {
+    if (!p.ready) p.ready = !p.wait || WaitForSingleObject(p.wait, 0) == WAIT_OBJECT_0;
+    return p.ready;
 }
 
 void ShotOverlay::Frame(const Theme& t) {
     if (done || panes.empty()) return;
-    int cur = PaneAt(mouse);
-    D2D1_POINT_2F local = cur >= 0 ? Local(panes[(size_t)cur], mouse) : D2D1_POINT_2F{-1e6f, -1e6f};
+    if (asked >= 0) panes[(size_t)asked].ready = true; // the caller waited for its turn
+    asked = -1;
+    if (FAILED(d3d->GetDeviceRemovedReason())) return Finish(false);
+    dirty = false;
+    const int cur = PaneAt(mouse);
+    const D2D1_POINT_2F local = cur >= 0 ? Local(panes[(size_t)cur], mouse) : D2D1_POINT_2F{-1e6f, -1e6f};
     hoverBtn = -1;
     for (const auto& [r, id] : btnsWas)
-        if (id / kPaneIds == cur && In(r, local)) hoverBtn = id;
-    clickBtn = -1;
-    static int pressBtn = -1;
-    if (pressed) {
-        pressBtn = hoverBtn;
-        if (pressBtn < 0 && mode == kRegion && !scrollPick) { // a press outside the buttons: a handle, a move, or a new region
-            drag = 1;
-            if (have && cur >= 0) {
-                const Pane& p = panes[(size_t)cur];
-                D2D1_POINT_2F a = Local(p, {region.left, region.top}), b = Local(p, {region.right, region.bottom});
-                D2D1_POINT_2F hs[8] = {{a.x, a.y}, {(a.x + b.x) / 2, a.y}, {b.x, a.y}, {b.x, (a.y + b.y) / 2}, {b.x, b.y}, {(a.x + b.x) / 2, b.y}, {a.x, b.y}, {a.x, (a.y + b.y) / 2}};
-                for (int i = 0; i < 8; ++i)
-                    if (std::hypot(local.x - hs[i].x, local.y - hs[i].y) < kHandleHit) drag = 3 + i;
-                if (drag == 1 && PtInRect(&region, mouse)) drag = 2;
-            }
-            grabbed = region;
-            if (drag == 1) have = false, region = {mouse.x, mouse.y, mouse.x, mouse.y};
-        }
-    }
-    if (down && drag && cur >= 0) {
-        int home = PaneAt(pressAt);
-        const RECT& bound = panes[(size_t)(std::max)(home, 0)].rc; // a region stays on the screen it began on
-        POINT m = {(std::clamp)(mouse.x, bound.left, bound.right), (std::clamp)(mouse.y, bound.top, bound.bottom)};
-        if (drag == 1) {
-            region = Norm(pressAt, m);
-        } else if (drag == 2) {
-            LONG dx = m.x - pressAt.x, dy = m.y - pressAt.y, w = grabbed.right - grabbed.left, h = grabbed.bottom - grabbed.top;
-            LONG l = (std::clamp)(grabbed.left + dx, bound.left, bound.right - w), tp = (std::clamp)(grabbed.top + dy, bound.top, bound.bottom - h);
-            region = {l, tp, l + w, tp + h};
-        } else {
-            int k = drag - 3;
-            RECT r = grabbed;
-            if (k == 0 || k == 6 || k == 7) r.left = m.x;
-            if (k == 2 || k == 3 || k == 4) r.right = m.x;
-            if (k == 0 || k == 1 || k == 2) r.top = m.y;
-            if (k == 4 || k == 5 || k == 6) r.bottom = m.y;
-            region = Norm({r.left, r.top}, {r.right, r.bottom});
-        }
-    }
-    if (released) {
-        if (pressBtn >= 0 && pressBtn == hoverBtn) clickBtn = pressBtn;
-        if (drag == 1) {
-            if (region.right - region.left < kMinRegion || region.bottom - region.top < kMinRegion) { // a click, not a drag: the window under it, framed as a region
-                region = {};
-                for (const Spot& s : spots)
-                    if (PtInRect(&s.rc, mouse)) {
-                        const RECT& b = panes[(size_t)(std::max)(cur, 0)].rc;
-                        region = {(std::max)(s.rc.left, b.left), (std::max)(s.rc.top, b.top), (std::min)(s.rc.right, b.right), (std::min)(s.rc.bottom, b.bottom)};
-                        break;
-                    }
-                have = region.right > region.left;
-            } else {
-                have = true;
-            }
-        } else if (drag) {
-            have = region.right - region.left >= kMinRegion && region.bottom - region.top >= kMinRegion;
-        } else if (pressBtn < 0 && scrollPick) {
-            RECT r;
-            if (ScrollHole(r)) Finish(true, kActScroll); // a click on something that scrolls: its capture starts
-        } else if (pressBtn < 0 && mode != kRegion) {
-            Finish(true); // window and screen: a click takes it
-        }
-        drag = 0;
-        pressBtn = -1;
-    }
-    if (clickBtn >= 0) {
-        int id = clickBtn % kPaneIds;
-        if (id <= kBtnScreen) mode = id, have = false, scrollPick = false;
-        else if (id == kBtnClose || id == kBtnCancel) Finish(false);
-        else if (id == kBtnTake) Finish(true);
-        else if (id == kBtnAct + kActScroll) scrollPick = true; // the button picks what scrolls first, as l does
-        else if (id >= kBtnAct && id <= kBtnAct + kActKeep) Finish(true, id - kBtnAct);
-    }
+        if (id / kPaneIds == cur && In(r, local)) hoverBtn = id; // the last one drawn is on top
+    if (pressed) Press(cur);
+    if ((down || released) && drag && drag != kDragMark && cur >= 0) Shape(); // also as it's let go: a quick flick ends where the hand did
+    if (released) Release(cur);
     pressed = released = false;
+    if (!done && fired >= 0) Click(std::exchange(fired, -1) % kPaneIds);
     if (done) return;
+    if (!Same(t.bg, seenBg) || !Same(t.accent, seenAccent)) { // never half in the old look
+        seenBg = t.bg, seenAccent = t.accent;
+        for (Pane& p : panes) p.fresh = true;
+    }
+    canvas->NewFrame();
     btnsNow.clear();
-    for (size_t i = 0; i < panes.size(); ++i) {
+    late = -1;
+    for (size_t i = 0; i < panes.size(); ++i) { // only a screen where something changed is drawn: the one the mouse is on, or has just left
         drawing = i;
-        DrawPane(t, panes[i]);
+        Pane& p = panes[i];
+        Look k = Plan(p);
+        for (const Hot& b : k.hot) btnsNow.push_back({b.r, b.id + (int)i * kPaneIds});
+        if (p.access && p.access->Listening()) Tell(p, k);
+        std::vector<RECT> harm = Harm(p, k);
+        if (harm.empty()) continue;
+        if (!Turn(p)) {
+            late = (int)i;
+            dirty = true;
+            continue;
+        }
+        if (!DrawPane(t, p, k, std::move(harm))) return Finish(false);
+        if (have && (int)i == Home()) stir = {};
+        p.was = std::move(k);
     }
     btnsWas.swap(btnsNow);
-    dirty = drag != 0;
 }
 
-void ShotOverlay::DrawPane(const Theme& t, Pane& p) {
-    Canvas& c = *canvas;
-    float W = (p.rc.right - p.rc.left) / p.scale, H = (p.rc.bottom - p.rc.top) / p.scale;
-    ctx->SetTarget(p.back.Get());
-    ctx->SetDpi(96 * p.scale, 96 * p.scale);
-    canvas->NewFrame();
-    ctx->BeginDraw();
-    ctx->SetTransform(D2D1::Matrix3x2F::Identity());
-    ctx->DrawBitmap(p.shot.Get(), D2D1::RectF(0, 0, W, H), 1, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR); // pixel for pixel
-    RECT hole = Hole();
-    RECT on = {(std::max)(hole.left, p.rc.left), (std::max)(hole.top, p.rc.top), (std::min)(hole.right, p.rc.right), (std::min)(hole.bottom, p.rc.bottom)};
-    bool lit = on.right > on.left && on.bottom > on.top;
-    Color shade = {0, 0, 0, kDim};
-    if (!lit) {
-        c.Fill({0, 0, W, H}, 0, shade);
+void ShotOverlay::PlanActions(const Pane& p, Look& k) { // by a finished region: a shot's tools, or a recording's start
+    const D2D1_SIZE_F room = Dips(p);
+    const D2D1_POINT_2F a = {k.lit.left, k.lit.top}, b = {k.lit.right, k.lit.bottom}, m = Local(p, mouse);
+    const bool tools = use == kShot;
+    const float high = tools ? kToolH : kActH;
+    const float wide = tools ? kKeepW + (kMainTiles - 1) * kToolW + kToolSep + kMarkTiles * kToolW + kToolSep + kToolW + 2 * kToolPad : 2 * kActW + kActGap; // a shot's main one is wider, with its words
+    const float y = b.y + kActDrop + high < room.height - 8 ? b.y + kActDrop : a.y - kActDrop - high >= 8 ? a.y - kActDrop - high : b.y - kActDrop - high; // below, above, or inside when the region fills the screen
+    const float x = (std::clamp)(tools ? b.x - wide : (a.x + b.x - wide) / 2, 8.0f, (std::max)(8.0f, room.width - wide - 8)); // a shot's at the corner the drag ended at: the hand is already there
+    const D2D1_RECT_F bar = {x, y, x + wide, y + high};
+    const size_t first = k.hot.size();
+    if (!tools) {
+        k.hot.push_back({{x, y, x + kActW, y + high}, kBtnTake, L"Record"});
+        k.hot.push_back({{x + kActW + kActGap, y, x + wide, y + high}, kBtnCancel, L"Cancel"});
     } else {
-        D2D1_POINT_2F a = Local(p, {on.left, on.top}), b = Local(p, {on.right, on.bottom});
-        c.Fill({0, 0, W, a.y}, 0, shade), c.Fill({0, b.y, W, H}, 0, shade);
-        c.Fill({0, a.y, a.x, b.y}, 0, shade), c.Fill({b.x, a.y, W, b.y}, 0, shade);
-        D2D1_RECT_F r = {a.x, a.y, b.x, b.y};
-        c.Stroke(r, 0, Color{1, 1, 1, 0.85f}, 1);
-        float k = (std::min)({kBracket, (b.x - a.x) / 3, (b.y - a.y) / 3});
-        Color ac = t.accentHi;
-        c.Line({a.x, a.y}, {a.x + k, a.y}, ac, kBracketW), c.Line({a.x, a.y}, {a.x, a.y + k}, ac, kBracketW);
-        c.Line({b.x, a.y}, {b.x - k, a.y}, ac, kBracketW), c.Line({b.x, a.y}, {b.x, a.y + k}, ac, kBracketW);
-        c.Line({a.x, b.y}, {a.x + k, b.y}, ac, kBracketW), c.Line({a.x, b.y}, {a.x, b.y - k}, ac, kBracketW);
-        c.Line({b.x, b.y}, {b.x - k, b.y}, ac, kBracketW), c.Line({b.x, b.y}, {b.x, b.y - k}, ac, kBracketW);
+        k.hot.push_back({bar, kBtnSolid, nullptr}); // between two tiles is still the bar, not the picture under it
+        float bx = x + kToolPad;
+        for (const ActTile& i : kActTiles) {
+            if (!kScrollReady && i.id == kBtnAct + kActScroll) continue;
+            if (i.id == kBtnMark || i.id == kBtnCancel) bx += kToolSep; // the marks and cancel stand apart
+            const float tw = i.id == kBtnAct + kActKeep ? kKeepW : kToolW;
+            const bool on = i.id >= kBtnMark && i.id < kBtnMark + kMarkTiles && kMarkKinds[i.id - kBtnMark] == tool;
+            k.hot.push_back({{bx, y + kToolPad, bx + tw, y + high - kToolPad}, i.id, i.tip, on});
+            bx += tw;
+        }
+    }
+    k.box[kActions] = {bar.left - 1, bar.top, bar.right + 1, bar.bottom + kDropH}; // and the soft drop under it
+    const Hot* over = nullptr;
+    for (size_t i = first; i < k.hot.size(); ++i) {
+        Hot& h = k.hot[i];
+        h.hover = h.id != kBtnSolid && In(h.r, m);
+        k.key[kActions] = k.key[kActions] * kKeyMix + (uint64_t)(h.id * 4 + (h.on ? 2 : 0) + (h.hover ? 1 : 0));
+        if (h.hover) over = &h;
+    }
+    if (!tools || !over || over->id == kBtnAct + kActKeep || drag) return; // the main one says what it does on it
+    k.tip = over->name; // its name and key, on the side away from the region
+    const float tipW = canvas->Measure(k.tip, Weight::Medium, 11.5f) + 2 * kTipPad;
+    const bool below = bar.top >= b.y; // the bar sits below the region: its tip goes under the bar, clear of the picture
+    float ty = below ? bar.bottom + kTipGap : bar.top - kTipGap - kTipH;
+    if (ty < 4 || ty + kTipH > room.height - 4) ty = below ? bar.top - kTipGap - kTipH : bar.bottom + kTipGap;
+    const float tx = (std::clamp)((over->r.left + over->r.right - tipW) / 2, 4.0f, (std::max)(4.0f, room.width - tipW - 4));
+    k.box[kTip] = {tx, ty, tx + tipW, ty + kTipH};
+    k.key[kTip] = (uint64_t)over->id;
+}
+
+const wchar_t* ShotOverlay::Hint() const {
+    if (scrollPick) {
+        RECT r{};
+        return ScrollHole(r) ? L"Click to capture all of it as it scrolls  ·  Esc stops it  ·  L or right click goes back" : L"Only what scrolls lights up: point at a page, a document or a list  ·  L goes back";
+    }
+    if (mode == kWindow) return L"Click a window. Whatever covers it is left out";
+    if (mode == kScreen) return L"Click a screen to take all of it";
+    if (!have) return L"Drag an area, or click a window to frame it  ·  C copies a colour  ·  Space: next mode";
+    switch (tool) {
+    case shot::kArrow: return L"Drag from where it starts to what it points at  ·  Ctrl+Z undoes  ·  Esc puts it down";
+    case shot::kMarker: return L"Paint over what matters  ·  Ctrl+Z undoes  ·  Esc puts it down";
+    case shot::kNumber: return L"Click to place 1, 2, 3 in order  ·  Ctrl+Z undoes  ·  Esc puts it down";
+    case shot::kCover: return L"Drag over anything private. Nothing under it is left in the picture  ·  Ctrl+Z undoes  ·  Esc puts it down";
+    default: break;
+    }
+    return use == kShot ? L"Drag the handles to adjust  ·  Enter or a double click copies and saves  ·  E edits  ·  L captures as it scrolls" : L"Drag the handles to adjust  ·  Enter starts recording";
+}
+
+void ShotOverlay::PlanBar(const Pane& p, Look& k) { // what to take, across the top
+    static const wchar_t* const kNames[kModes] = {L"Region", L"Window", L"Screen"};
+    const float room = Dips(p).width;
+    const D2D1_POINT_2F m = Local(p, mouse);
+    RECT r{};
+    const bool again = LastArea(r);
+    const float wide = (float)kModes * kBarItemW + (again ? kBarLast : 0) + kBarClose + 2 * kBarPad, top = kBarTop + kBarPad, low = kBarTop + kBarH - kBarPad;
+    const D2D1_RECT_F bar = {(room - wide) / 2, kBarTop, (room + wide) / 2, kBarTop + kBarH};
+    k.hot.push_back({bar, kBtnSolid, nullptr});
+    const size_t first = k.hot.size();
+    float x = bar.left + kBarPad;
+    for (int i = 0; i < kModes; ++i, x += kBarItemW) k.hot.push_back({{x, top, x + kBarItemW, low}, i, kNames[i], mode == i});
+    if (again) k.hot.push_back({{x, top, x + kBarLast, low}, kBtnLast, L"The same area as last time  ·  D"}), x += kBarLast;
+    k.hot.push_back({{x, top, x + kBarClose - kBarPad, low}, kBtnClose, L"Close  ·  Esc"});
+    k.box[kBar] = {bar.left - 1, bar.top, bar.right + 1, bar.bottom + kDropH};
+    for (size_t i = first; i < k.hot.size(); ++i) {
+        Hot& h = k.hot[i];
+        h.hover = In(h.r, m);
+        k.key[kBar] = k.key[kBar] * kKeyMix + (uint64_t)(h.id * 4 + (h.on ? 2 : 0) + (h.hover ? 1 : 0));
+        if (h.hover && h.id >= kModes) k.hint = h.name; // the tiles with no words on them
+    }
+    if (!k.hint) k.hint = Hint();
+    const float hintW = canvas->Measure(k.hint, Weight::Regular, 11.5f) + 28;
+    k.box[kHint] = {(room - hintW) / 2, bar.bottom + kHintGap, (room + hintW) / 2, bar.bottom + kHintGap + kHintH};
+    k.key[kHint] = (uint64_t) reinterpret_cast<uintptr_t>(k.hint); // always one of these same words
+}
+
+ShotOverlay::Look ShotOverlay::Plan(const Pane& p) {
+    Look k;
+    const D2D1_SIZE_F room = Dips(p);
+    const RECT hole = Hole();
+    RECT on{};
+    const bool shaping = drag && drag != kDragMark;
+    if (IntersectRect(&on, &hole, &p.rc)) {
+        const D2D1_POINT_2F a = Local(p, {on.left, on.top}), b = Local(p, {on.right, on.bottom});
+        k.lit = {a.x, a.y, b.x, b.y};
+        k.box[kShade] = Inset(k.lit, -kBracketW, -kBracketW);
+        k.key[kShade] = Marked() && (int)drawing == Home(); // marks left behind go from the screen too, even when a window just as big is lit next
         wchar_t size[48];
         swprintf_s(size, L"%ld × %ld", hole.right - hole.left, hole.bottom - hole.top); // its size in real pixels
-        std::wstring label = size;
-        if (scrollPick) label = L"Scrolls  ·  " + label;
+        k.label = size;
+        if (scrollPick) k.label = L"Scrolls  ·  " + k.label;
         else if (mode == kWindow)
             for (const Spot& s : spots)
                 if (PtInRect(&s.rc, mouse)) {
-                    if (!s.title.empty()) label = s.title.substr(0, 48) + L"  ·  " + label;
+                    if (!s.title.empty()) k.label = s.title.substr(0, 48) + L"  ·  " + k.label;
                     break;
                 }
-        float lw = c.Measure(label, Weight::Medium, 12) + 2 * kSizePad;
-        float ly = a.y - kSizeH - kSizeGap >= 0 ? a.y - kSizeH - kSizeGap : a.y + kSizeGap;
-        D2D1_RECT_F lr = {(std::clamp)(a.x, 4.0f, (std::max)(4.0f, W - lw - 4)), ly, 0, ly + kSizeH};
-        lr.right = lr.left + lw;
-        c.Fill(lr, kSizeH / 2, Color{0.06f, 0.06f, 0.08f, 0.88f});
-        c.Text(label, lr, Weight::Medium, 12, Color{1, 1, 1, 0.95f}, Align::Center);
-        if (mode == kRegion && have && !drag && !scrollPick) {
-            D2D1_POINT_2F hs[8] = {{a.x, a.y}, {(a.x + b.x) / 2, a.y}, {b.x, a.y}, {b.x, (a.y + b.y) / 2}, {b.x, b.y}, {(a.x + b.x) / 2, b.y}, {a.x, b.y}, {a.x, (a.y + b.y) / 2}};
-            for (auto& h : hs) c.Dot(h, kHandleR + 1.5f, t.accent), c.Dot(h, kHandleR, Color{1, 1, 1, 1});
-            DrawActions(t, p);
+        const float lw = canvas->Measure(k.label, Weight::Medium, 12) + 2 * kSizePad;
+        const float lx = (std::clamp)(a.x, 4.0f, (std::max)(4.0f, room.width - lw - 4)), ly = a.y - kSizeH - kSizeGap >= 0 ? a.y - kSizeH - kSizeGap : a.y + kSizeGap;
+        k.box[kLabel] = {lx, ly, lx + lw, ly + kSizeH};
+        k.key[kLabel] = std::hash<std::wstring>{}(k.label);
+        if (mode == kRegion && have && !scrollPick && !shaping) {
+            if (tool == shot::kSelect) k.box[kHandles] = Inset(k.lit, -kHandleR - 2, -kHandleR - 2);
+            PlanActions(p, k);
         }
     }
-    bool here = PaneAt(mouse) == (int)drawing;
-    D2D1_POINT_2F m = Local(p, mouse);
-    if (here && mode == kRegion && !have && !drag && !scrollPick) { // a crosshair right across, for lining up
-        c.Line({0, m.y}, {W, m.y}, Color{1, 1, 1, 0.32f}, 1, false);
-        c.Line({m.x, 0}, {m.x, H}, Color{1, 1, 1, 0.32f}, 1, false);
+    if (PaneAt(mouse) != (int)drawing) return k;
+    const D2D1_POINT_2F m = Local(p, mouse);
+    if (mode == kRegion && !have && !drag && !scrollPick) { // a crosshair right across, for lining up
+        k.box[kAcross] = {0, m.y - 1, room.width, m.y + 1};
+        k.box[kDown] = {m.x - 1, 0, m.x + 1, room.height};
     }
-    if (here && mode == kRegion && (!have || drag) && !scrollPick) DrawLoupe(t, p);
-    if (here && !drag) DrawBar(t, p);
-    ctx->EndDraw();
-    p.swap->Present(drawing == 0 ? 1 : 0, 0); // the first screen keeps time; the others don't wait twice
+    if (mode == kRegion && (!have || shaping) && !scrollPick) {
+        const float side = kLoupeCells * kLoupeCell;
+        float x = m.x + kLoupeGap, y = m.y + kLoupeGap;
+        if (x + side > room.width - 8) x = m.x - kLoupeGap - side; // never off the screen's edge
+        if (y + side + kLoupeInfoH > room.height - 8) y = m.y - kLoupeGap - side - kLoupeInfoH;
+        k.box[kLoupe] = {x - kLoupeRim, y - kLoupeRim, x + side + kLoupeRim, y + side + kLoupeInfoH + kLoupeRim};
+        k.key[kLoupe] = (uint64_t)(uint32_t)mouse.x << 32 | (uint32_t)mouse.y;
+    }
+    if (!shaping) PlanBar(p, k);
+    return k;
 }
 
-void ShotOverlay::DrawBar(const Theme& t, const Pane& p) {
+std::vector<RECT> ShotOverlay::Harm(const Pane& p, const Look& k) const {
+    const RECT all = {0, 0, p.rc.right - p.rc.left, p.rc.bottom - p.rc.top};
+    if (p.fresh) return {all};
+    std::vector<RECT> out;
+    auto add = [&](const D2D1_RECT_F& r, float by) {
+        if (shot::Empty(r)) return;
+        const RECT px = {(LONG)std::floor(r.left * by) - 1, (LONG)std::floor(r.top * by) - 1, (LONG)std::ceil(r.right * by) + 1, (LONG)std::ceil(r.bottom * by) + 1}; // a pixel more: soft edges
+        RECT in{};
+        if (IntersectRect(&in, &px, &all)) AddRect(out, in);
+    };
+    for (int i = 0; i < kPieces; ++i) {
+        const D2D1_RECT_F &a = p.was.box[i], &b = k.box[i];
+        if (a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom && p.was.key[i] == k.key[i]) continue;
+        add(a, p.scale), add(b, p.scale);
+    }
+    if (have && (int)drawing == Home()) add(stir, 1); // these are pixels already
+    return out;
+}
+
+// ---- drawing
+
+bool ShotOverlay::DrawPane(const Theme& t, Pane& p, const Look& k, std::vector<RECT> harm) {
+    std::vector<RECT> paint = harm;
+    for (const RECT& r : p.harmWas) AddRect(paint, r); // this buffer sat out the last frame
+    p.harmWas = std::move(harm);
+    const bool marked = Marked() && (int)drawing == Home();
+    if (!shot::Empty(k.box[kLoupe])) FillLoupe(p); // before the drawing starts: what's on the card can't change half way through
+    if (marked) FillUnder(p);
+    ctx->SetTarget(p.back.Get());
+    ctx->SetDpi(96, 96); // a dip of the target is a pixel; the screen's own scale is a transform
+    ctx->BeginDraw();
+    for (const RECT& r : paint) {
+        const D2D1_RECT_F px = {(float)r.left, (float)r.top, (float)r.right, (float)r.bottom};
+        ctx->SetTransform(D2D1::Matrix3x2F::Identity());
+        ctx->PushAxisAlignedClip(px, D2D1_ANTIALIAS_MODE_ALIASED);
+        ctx->Clear(D2D1::ColorF(0, 0, 0, 0));
+        if (marked) DrawMarks(p, k, px);
+        ctx->SetTransform(D2D1::Matrix3x2F::Scale(p.scale, p.scale));
+        DrawPieces(t, p, k, {px.left / p.scale, px.top / p.scale, px.right / p.scale, px.bottom / p.scale});
+        ctx->SetTransform(D2D1::Matrix3x2F::Identity());
+        ctx->PopAxisAlignedClip();
+    }
+    DXGI_PRESENT_PARAMETERS how = {}; // no rectangles: all of it
+    if (!p.fresh) how.DirtyRectsCount = (UINT)paint.size(), how.pDirtyRects = paint.data();
+    p.fresh = p.ready = false;
+    return SUCCEEDED(ctx->EndDraw()) && SUCCEEDED(p.swap->Present1(1, 0, &how));
+}
+
+void ShotOverlay::DrawPieces(const Theme& t, const Pane& p, const Look& k, const D2D1_RECT_F& seen) { // whatever reaches into that part, back to front
     Canvas& c = *canvas;
-    float W = (p.rc.right - p.rc.left) / p.scale;
-    static const wchar_t* const kNames[kModes] = {L"Region", L"Window", L"Screen"};
-    float bw = (float)kModes * kBarItemW + kBarClose + 2 * kBarPad;
-    D2D1_RECT_F bar = {(W - bw) / 2, kBarTop, (W + bw) / 2, kBarTop + kBarH};
-    c.Fill({bar.left - 1, bar.top + 2, bar.right + 1, bar.bottom + 4}, kBarR + 1, Color{0, 0, 0, 0.3f}); // a soft drop under it
+    const D2D1_SIZE_F room = Dips(p);
+    auto sees = [&](int i) { return !shot::Empty(shot::Meet(k.box[i], seen)); };
+    DrawShade(t, p, k, seen);
+    if (sees(kLabel)) {
+        c.Fill(k.box[kLabel], kSizeH / 2, Color{0.06f, 0.06f, 0.08f, 0.88f});
+        c.Text(k.label, k.box[kLabel], Weight::Medium, 12, Color{1, 1, 1, 0.95f}, Align::Center);
+    }
+    if (sees(kHandles))
+        for (int i = 0; i < kSides; ++i) c.Dot(HandleOf(k.lit, i), kHandleR + 1.5f, t.accent), c.Dot(HandleOf(k.lit, i), kHandleR, Color{1, 1, 1, 1});
+    if (sees(kActions)) DrawActions(t, k);
+    if (sees(kTip)) {
+        c.Fill(k.box[kTip], kTipH / 2, Color{0.06f, 0.06f, 0.08f, 0.92f});
+        c.Text(k.tip, k.box[kTip], Weight::Medium, 11.5f, Color{1, 1, 1, 0.95f}, Align::Center);
+    }
+    const D2D1_POINT_2F m = Local(p, mouse);
+    if (sees(kAcross)) c.Line({0, m.y}, {room.width, m.y}, Color{1, 1, 1, 0.32f}, 1, false);
+    if (sees(kDown)) c.Line({m.x, 0}, {m.x, room.height}, Color{1, 1, 1, 0.32f}, 1, false);
+    if (sees(kLoupe)) DrawLoupe(t, p, k);
+    if (sees(kBar)) DrawBar(t, k);
+    if (sees(kHint)) {
+        c.Fill(k.box[kHint], kHintH / 2, Color{0.06f, 0.06f, 0.08f, 0.8f});
+        c.Text(k.hint, k.box[kHint], Weight::Regular, 11.5f, Color{1, 1, 1, 0.88f}, Align::Center);
+    }
+}
+
+void ShotOverlay::DrawShade(const Theme& t, const Pane& p, const Look& k, const D2D1_RECT_F& seen) {
+    Canvas& c = *canvas;
+    const D2D1_SIZE_F room = Dips(p);
+    const D2D1_RECT_F r = k.lit;
+    const Color shade = {0, 0, 0, kDim};
+    if (shot::Empty(r)) return c.Fill({0, 0, room.width, room.height}, 0, shade);
+    c.Fill({0, 0, room.width, r.top}, 0, shade), c.Fill({0, r.bottom, room.width, room.height}, 0, shade);
+    c.Fill({0, r.top, r.left, r.bottom}, 0, shade), c.Fill({r.right, r.top, room.width, r.bottom}, 0, shade);
+    if (shot::Empty(shot::Meet(k.box[kShade], seen))) return;
+    c.Stroke(r, 0, Color{1, 1, 1, 0.85f}, 1);
+    const float len = (std::min)({kBracket, (r.right - r.left) / 3, (r.bottom - r.top) / 3});
+    for (int i = 0; i < 4; ++i) { // the corner marks
+        const bool right = i % 2 == 1, low = i >= 2;
+        const D2D1_POINT_2F o = {right ? r.right : r.left, low ? r.bottom : r.top};
+        c.Line(o, {o.x + (right ? -len : len), o.y}, t.accentHi, kBracketW);
+        c.Line(o, {o.x, o.y + (low ? -len : len)}, t.accentHi, kBracketW);
+    }
+}
+
+void ShotOverlay::DrawMarks(const Pane& p, const Look& k, const D2D1_RECT_F& px) { // in the picture's pixels, which are this screen's. only inside what's taken
+    const D2D1_RECT_F in = {std::round(k.lit.left * p.scale), std::round(k.lit.top * p.scale), std::round(k.lit.right * p.scale), std::round(k.lit.bottom * p.scale)}, seen = shot::Meet(in, px);
+    if (shot::Empty(seen) || !painter) return;
+    ctx->PushAxisAlignedClip(in, D2D1_ANTIALIAS_MODE_ALIASED);
+    if (under) ctx->DrawBitmap(under.Get(), D2D1::RectF((float)underAt.left, (float)underAt.top, (float)underAt.right, (float)underAt.bottom), 1, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
+    shot::Marks all = marks;
+    if (drag == kDragMark) all.push_back(std::shared_ptr<const shot::Mark>(std::shared_ptr<const void>(), &draft)); // not owned: it's only here for this call
+    painter->Paint(p.pic, all, 0, all.size(), seen);
+    ctx->PopAxisAlignedClip();
+}
+
+void ShotOverlay::FillUnder(const Pane& p) {
+    if (!painter) return;
+    RECT want{};
+    auto add = [&](const shot::Mark& m) {
+        if (m.kind != shot::kMarker || m.pts.empty()) return;
+        const float pad = shot::Reach(m);
+        const D2D1_RECT_F b = Inset(painter->Bounds(m), -pad, -pad);
+        const RECT r = {(LONG)std::floor(b.left), (LONG)std::floor(b.top), (LONG)std::ceil(b.right), (LONG)std::ceil(b.bottom)}, was = want;
+        UnionRect(&want, &was, &r);
+    };
+    for (const auto& m : marks) add(*m);
+    if (drag == kDragMark) add(draft);
+    const RECT pic = {0, 0, (LONG)p.pic.w, (LONG)p.pic.h};
+    RECT part{};
+    if (!IntersectRect(&part, &want, &pic)) return (void)under.Reset();
+    if (under) {
+        RECT both{};
+        UnionRect(&both, &underAt, &part);
+        if (EqualRect(&both, &underAt)) return;
+        part = both;
+    }
+    part = {part.left / kUnderGrid * kUnderGrid, part.top / kUnderGrid * kUnderGrid, (std::min)((part.right + kUnderGrid - 1) / kUnderGrid * kUnderGrid, pic.right),
+            (std::min)((part.bottom + kUnderGrid - 1) / kUnderGrid * kUnderGrid, pic.bottom)}; // some to spare: a long stroke doesn't make it anew at every move
+    const D2D1_BITMAP_PROPERTIES bp = D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96, 96);
+    const D2D1_SIZE_U size = {(UINT32)(part.right - part.left), (UINT32)(part.bottom - part.top)};
+    under.Reset(); // the old one first: never two of them
+    underAt = part;
+    ctx->CreateBitmap(size, p.pic.px.data() + ((size_t)part.top * p.pic.w + (size_t)part.left) * 4, p.pic.w * 4, bp, &under);
+}
+
+void ShotOverlay::DrawBar(const Theme& t, const Look& k) {
+    Canvas& c = *canvas;
+    const D2D1_RECT_F b = k.box[kBar], bar = {b.left + 1, b.top, b.right - 1, b.bottom - kDropH};
+    c.Fill({bar.left - 1, bar.top + 2, bar.right + 1, bar.bottom + kDropH}, kBarR + 1, Color{0, 0, 0, 0.3f}); // a soft drop under it
     c.Fill(bar, kBarR, t.bg.Mix(t.cardHi, 0.4f).Alpha(0.96f));
     c.StrokeV(bar, kBarR, t.hairTop, t.hairBot, 1);
-    float x = bar.left + kBarPad;
-    D2D1_POINT_2F m = Local(p, mouse);
-    for (int i = 0; i < kModes; ++i) {
-        D2D1_RECT_F r = {x, bar.top + kBarPad, x + kBarItemW, bar.bottom - kBarPad};
-        bool on = mode == i, hover = In(r, m);
-        if (on) c.Fill(r, kBarR - kBarPad, t.accent);
-        else if (hover) c.Fill(r, kBarR - kBarPad, t.track);
-        Color ink = on ? t.onAccent : t.text;
-        ModeIcon(c, i, {r.left + 24, (r.top + r.bottom) / 2}, 15, ink);
-        c.Text(kNames[i], {r.left + 38, r.top, r.right - 6, r.bottom}, Weight::Medium, 12.5f, ink);
-        Button(r, i);
-        x += kBarItemW;
+    for (const Hot& i : k.hot) {
+        if (i.id > kBtnClose) continue; // the actions' own
+        const D2D1_RECT_F r = i.r;
+        const D2D1_POINT_2F mid = {(r.left + r.right) / 2, (r.top + r.bottom) / 2};
+        if (i.on) c.Fill(r, kBarR - kBarPad, t.accent);
+        else if (i.hover) c.Fill(r, kBarR - kBarPad, t.track);
+        const Color ink = i.on ? t.onAccent : t.text;
+        if (i.id == kBtnClose) {
+            c.Icon(glyph::Close, mid, 18, t.textDim);
+        } else if (i.id == kBtnLast) { // the region's corner marks round a turning arrow
+            ModeIcon(c, kRegion, mid, 20, ink, false);
+            c.Icon(glyph::Restart, mid, 12, ink);
+        } else {
+            ModeIcon(c, i.id, {r.left + 24, mid.y}, 15, ink);
+            c.Text(i.name, {r.left + 38, r.top, r.right - 6, r.bottom}, Weight::Medium, 12.5f, ink);
+        }
     }
-    D2D1_RECT_F close = {x, bar.top + kBarPad, x + kBarClose - kBarPad, bar.bottom - kBarPad};
-    if (In(close, m)) c.Fill(close, kBarR - kBarPad, t.track);
-    c.Icon(glyph::Close, {(close.left + close.right) / 2, (close.top + close.bottom) / 2}, 18, t.textDim);
-    Button(close, kBtnClose);
-    RECT under{};
-    const wchar_t* hint = scrollPick ? (ScrollHole(under) ? L"Click to capture all of it as it scrolls  ·  Esc stops it  ·  L or right click goes back"
-                                                          : L"Only what scrolls lights up: point at a page, a document or a list  ·  L goes back")
-                          : mode == kWindow ? L"Click a window. Whatever covers it is left out"
-                          : mode == kScreen ? L"Click a screen to take all of it"
-                          : have ? (use == kShot ? L"Drag the handles to adjust  ·  Enter or a double click copies and saves  ·  E edits  ·  L captures as it scrolls" : L"Drag the handles to adjust  ·  Enter starts recording")
-                                 : L"Drag an area, or click a window to frame it  ·  C copies a colour  ·  Space: next mode";
-    float hw = c.Measure(hint, Weight::Regular, 11.5f) + 28;
-    D2D1_RECT_F hr = {(W - hw) / 2, bar.bottom + kHintGap, (W + hw) / 2, bar.bottom + kHintGap + kHintH};
-    c.Fill(hr, kHintH / 2, Color{0.06f, 0.06f, 0.08f, 0.8f});
-    c.Text(hint, hr, Weight::Regular, 11.5f, Color{1, 1, 1, 0.88f}, Align::Center);
 }
 
-void ShotOverlay::DrawLoupe(const Theme& t, const Pane& p) {
+void ShotOverlay::DrawActions(const Theme& t, const Look& k) {
     Canvas& c = *canvas;
-    float W = (p.rc.right - p.rc.left) / p.scale, H = (p.rc.bottom - p.rc.top) / p.scale;
-    float side = kLoupeCells * kLoupeCell;
-    D2D1_POINT_2F m = Local(p, mouse);
-    float x = m.x + kLoupeGap, y = m.y + kLoupeGap;
-    if (x + side > W - 8) x = m.x - kLoupeGap - side; // never off the screen's edge
-    if (y + side + kLoupeInfoH > H - 8) y = m.y - kLoupeGap - side - kLoupeInfoH;
-    D2D1_RECT_F box = {x, y, x + side, y + side};
-    c.Fill({box.left - 3, box.top - 3, box.right + 3, box.bottom + kLoupeInfoH + 3}, kLoupeR, Color{0.06f, 0.06f, 0.08f, 0.94f});
-    LONG px = mouse.x - p.rc.left, py = mouse.y - p.rc.top, half = kLoupeCells / 2;
-    D2D1_RECT_F src = {(px - half) / p.scale, (py - half) / p.scale, (px + half + 1) / p.scale, (py + half + 1) / p.scale};
+    if (use == kShot) {
+        const D2D1_RECT_F b = k.box[kActions], bar = {b.left + 1, b.top, b.right - 1, b.bottom - kDropH};
+        c.Fill({bar.left - 1, bar.top + 2, bar.right + 1, bar.bottom + kDropH}, kToolH / 2 + 1, Color{0, 0, 0, 0.3f});
+        c.Fill(bar, kToolH / 2, t.bg.Mix(t.cardHi, 0.4f).Alpha(0.97f));
+        c.StrokeV(bar, kToolH / 2, t.hairTop, t.hairBot, 1);
+    }
+    for (const Hot& i : k.hot) {
+        if (i.id < kBtnTake || i.id == kBtnSolid) continue; // the top bar's
+        const D2D1_RECT_F r = i.r;
+        const float cy = (r.top + r.bottom) / 2;
+        if (use != kShot) {
+            const bool start = i.id == kBtnTake;
+            c.Fill({r.left, r.top + 2, r.right, r.bottom + 3}, kActH / 2, Color{0, 0, 0, 0.28f});
+            c.Fill(r, kActH / 2, start ? (i.hover ? t.accentHi : t.accent) : t.bg.Mix(t.cardHi, i.hover ? 0.7f : 0.4f).Alpha(0.97f));
+            if (start) c.Dot({r.left + 22, cy}, 5, Color{0.95f, 0.25f, 0.28f, 1}); // the red of a recording
+            c.Text(i.name, r, Weight::Medium, 12.5f, start ? t.onAccent : t.text, Align::Center);
+            continue;
+        }
+        const bool primary = i.id == kBtnAct + kActKeep;
+        if (i.id == kBtnMark || i.id == kBtnCancel) c.Line({r.left - kToolSep / 2, r.top + 8}, {r.left - kToolSep / 2, r.bottom - 8}, t.textLow.Alpha(0.5f), 1, false);
+        if (primary) c.Fill(r, kToolW / 2, i.hover ? t.accentHi : t.accent);
+        else if (i.on) c.Fill(r, kToolW / 2, t.accent);
+        else if (i.hover) c.Fill(r, kToolW / 2, t.track);
+        const D2D1_POINT_2F at = {primary ? r.left + kToolW / 2 + 2 : (r.left + r.right) / 2, cy};
+        ToolIcon(c, i.id, at, primary || i.on ? t.onAccent : i.hover ? t.text : t.textDim);
+        if (primary) c.Text(L"Copy & save", {at.x + kToolIcon / 2 + 6, r.top, r.right - 8, r.bottom}, Weight::Semi, 12.5f, t.onAccent);
+    }
+}
+
+void ShotOverlay::FillLoupe(const Pane& p) { // the pixels round the mouse, straight from the picture: no second copy of the screen on the card for them
+    uint32_t px[kLoupeCells * kLoupeCells];
+    const LONG half = kLoupeCells / 2, mx = mouse.x - p.rc.left, my = mouse.y - p.rc.top;
+    for (LONG y = 0; y < kLoupeCells; ++y)
+        for (LONG x = 0; x < kLoupeCells; ++x) {
+            const LONG sx = mx - half + x, sy = my - half + y;
+            uint32_t& to = px[y * kLoupeCells + x];
+            to = 0xFF000000; // past the screen's edge
+            if (sx >= 0 && sy >= 0 && sx < (LONG)p.pic.w && sy < (LONG)p.pic.h) memcpy(&to, p.pic.px.data() + ((size_t)sy * p.pic.w + (size_t)sx) * 4, 4);
+        }
+    constexpr UINT32 kPitch = kLoupeCells * 4;
+    if (loupe) {
+        loupe->CopyFromMemory(nullptr, px, kPitch);
+        return;
+    }
+    const D2D1_BITMAP_PROPERTIES bp = D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96, 96);
+    const D2D1_SIZE_U size = {(UINT32)kLoupeCells, (UINT32)kLoupeCells};
+    ctx->CreateBitmap(size, px, kPitch, bp, &loupe);
+}
+
+void ShotOverlay::DrawLoupe(const Theme& t, const Pane& p, const Look& k) {
+    Canvas& c = *canvas;
+    const D2D1_RECT_F whole = k.box[kLoupe], box = {whole.left + kLoupeRim, whole.top + kLoupeRim, whole.right - kLoupeRim, whole.bottom - kLoupeRim - kLoupeInfoH};
+    c.Fill(whole, kLoupeR, Color{0.06f, 0.06f, 0.08f, 0.94f});
+    const LONG px = mouse.x - p.rc.left, py = mouse.y - p.rc.top, half = kLoupeCells / 2;
     c.PushClip(box);
     c.Fill(box, 0, Color{0, 0, 0, 1});
-    ctx->DrawBitmap(p.shot.Get(), box, 1, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, &src); // every pixel a square: exact edges
+    if (loupe) ctx->DrawBitmap(loupe.Get(), box, 1, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR); // every pixel a square: exact edges
     for (int i = 1; i < kLoupeCells; ++i) { // the grid, faint
         c.Line({box.left + i * kLoupeCell, box.top}, {box.left + i * kLoupeCell, box.bottom}, Color{0, 0, 0, 0.18f}, 1, false);
         c.Line({box.left, box.top + i * kLoupeCell}, {box.right, box.top + i * kLoupeCell}, Color{0, 0, 0, 0.18f}, 1, false);
@@ -726,79 +1285,24 @@ void ShotOverlay::DrawLoupe(const Theme& t, const Pane& p) {
     c.Text(at, {box.left + 30, iy + 16, box.right, iy + 32}, Weight::Regular, 11, Color{1, 1, 1, 0.6f});
 }
 
-void ShotOverlay::DrawActions(const Theme& t, const Pane& p) { // by a finished region: a shot's tools, or a recording's start
-    Canvas& c = *canvas;
-    float W = (p.rc.right - p.rc.left) / p.scale, H = (p.rc.bottom - p.rc.top) / p.scale;
-    D2D1_POINT_2F a = Local(p, {region.left, region.top}), b = Local(p, {region.right, region.bottom});
-    D2D1_POINT_2F m = Local(p, mouse);
-    if (use == kShot) { // the corner the drag ended at: the hand is already there. below it, above it, or inside when the region fills the screen
-        struct Tool {
-            int act;
-            const wchar_t* tip;
-        };
-        static const Tool kTools[] = {{kActKeep, L"Copy and save  ·  Enter"}, {kActCopy, L"Copy only  ·  Ctrl+C"}, {kActSave, L"Save only  ·  Ctrl+S"}, {kActEdit, L"Edit  ·  E"},
-                                      {kActText, L"Copy the text  ·  T"}, {kActScroll, L"Scrolling capture  ·  L"}, {-1, L"Cancel  ·  Esc"}};
-        constexpr int n = (int)std::size(kTools) - (kScrollReady ? 0 : 1);
-        float w = (n - 1) * kToolW + kKeepW + kToolSep + 2 * kToolPad; // the main one wider, with its words
-        float y = b.y + kActDrop + kToolH < H - 8 ? b.y + kActDrop : a.y - kActDrop - kToolH >= 8 ? a.y - kActDrop - kToolH : b.y - kActDrop - kToolH;
-        float x = (std::clamp)(b.x - w, 8.0f, (std::max)(8.0f, W - w - 8));
-        D2D1_RECT_F bar = {x, y, x + w, y + kToolH};
-        c.Fill({bar.left - 1, bar.top + 2, bar.right + 1, bar.bottom + 4}, kToolH / 2 + 1, Color{0, 0, 0, 0.3f});
-        c.Fill(bar, kToolH / 2, t.bg.Mix(t.cardHi, 0.4f).Alpha(0.97f));
-        c.StrokeV(bar, kToolH / 2, t.hairTop, t.hairBot, 1);
-        float bx = bar.left + kToolPad;
-        const wchar_t* tip = nullptr;
-        D2D1_RECT_F tipAt{};
-        for (int i = 0; i < (int)std::size(kTools); ++i) {
-            if (!kScrollReady && kTools[i].act == kActScroll) continue;
-            if (kTools[i].act < 0) { // cancel stands apart
-                c.Line({bx + kToolSep / 2, bar.top + 12}, {bx + kToolSep / 2, bar.bottom - 12}, t.textLow.Alpha(0.5f), 1, false);
-                bx += kToolSep;
-            }
-            bool primary = kTools[i].act == kActKeep;
-            float tw = primary ? kKeepW : kToolW;
-            D2D1_RECT_F r = {bx, bar.top + kToolPad, bx + tw, bar.bottom - kToolPad};
-            bool hover = In(r, m);
-            if (primary) c.Fill(r, kToolW / 2, hover ? t.accentHi : t.accent);
-            else if (hover) c.Fill(r, kToolW / 2, t.track);
-            D2D1_POINT_2F at = {primary ? r.left + kToolW / 2 + 2 : (r.left + r.right) / 2, (r.top + r.bottom) / 2};
-            ToolIcon(c, kTools[i].act, at, primary ? t.onAccent : hover ? t.text : t.textDim);
-            if (primary) c.Text(L"Copy & save", {at.x + kToolIcon / 2 + 6, r.top, r.right - 8, r.bottom}, Weight::Semi, 12.5f, t.onAccent);
-            Button(r, kTools[i].act < 0 ? kBtnCancel : kBtnAct + kTools[i].act);
-            if (hover && !primary) tip = kTools[i].tip, tipAt = r; // the main one says what it does on it
-            bx += tw;
-        }
-        if (tip) { // its name and key, on the side away from the region
-            float tw = c.Measure(tip, Weight::Medium, 11.5f) + 2 * kTipPad;
-            bool above = bar.top >= b.y; // the bar sits below the region: its tip goes under the bar, clear of the picture
-            float ty = above ? bar.bottom + kTipGap : bar.top - kTipGap - kTipH;
-            if (ty < 4 || ty + kTipH > H - 4) ty = above ? bar.top - kTipGap - kTipH : bar.bottom + kTipGap;
-            float tx = (std::clamp)((tipAt.left + tipAt.right - tw) / 2, 4.0f, (std::max)(4.0f, W - tw - 4));
-            D2D1_RECT_F tr = {tx, ty, tx + tw, ty + kTipH};
-            c.Fill(tr, kTipH / 2, Color{0.06f, 0.06f, 0.08f, 0.92f});
-            c.Text(tip, tr, Weight::Medium, 11.5f, Color{1, 1, 1, 0.95f}, Align::Center);
-        }
-        return;
-    }
-    constexpr int n = 2;
-    float w = n * kActW + (n - 1) * kActGap;
-    float y = b.y + kActDrop + kActH < H - 8 ? b.y + kActDrop : a.y - kActDrop - kActH >= 8 ? a.y - kActDrop - kActH : b.y - kActDrop - kActH; // below, above, or inside when it fills the screen
-    float x = (std::clamp)((a.x + b.x - w) / 2, 8.0f, (std::max)(8.0f, W - w - 8));
-    struct Act {
-        const wchar_t* label;
-        int id;
-        bool primary;
+void ShotOverlay::Tell(const Pane& p, const Look& k) const {
+    auto onScreen = [&](const D2D1_RECT_F& r) {
+        return RECT{p.rc.left + std::lround(r.left * p.scale), p.rc.top + std::lround(r.top * p.scale), p.rc.left + std::lround(r.right * p.scale), p.rc.top + std::lround(r.bottom * p.scale)};
     };
-    Act acts[n] = {{L"Record", kBtnTake, true}, {L"Cancel", kBtnCancel, false}};
-    bool shot = false;
-    for (int i = 0; i < n; ++i) {
-        D2D1_RECT_F r = {x, y, x + kActW, y + kActH};
-        bool hover = In(r, m);
-        c.Fill({r.left, r.top + 2, r.right, r.bottom + 3}, kActH / 2, Color{0, 0, 0, 0.28f});
-        c.Fill(r, kActH / 2, acts[i].primary ? (hover ? t.accentHi : t.accent) : t.bg.Mix(t.cardHi, hover ? 0.7f : 0.4f).Alpha(0.97f));
-        if (acts[i].primary && !shot) c.Dot({r.left + 22, (r.top + r.bottom) / 2}, 5, Color{0.95f, 0.25f, 0.28f, 1}); // the red of a recording
-        c.Text(acts[i].label, r, Weight::Medium, 12.5f, acts[i].primary ? t.onAccent : t.text, Align::Center);
-        Button(r, acts[i].id);
-        x += kActW + kActGap;
+    std::vector<Access::Item> items;
+    for (const Hot& i : k.hot) {
+        if (!i.name) continue;
+        Access::Item a;
+        const bool turns = i.id < kModes || (i.id >= kBtnMark && i.id < kBtnMark + kMarkTiles);
+        a.id = (uint32_t)i.id + 1, a.role = turns ? Access::kToggle : Access::kButton; // 0 is the window itself
+        a.name = i.name, a.on = i.on, a.px = onScreen(i.r);
+        items.push_back(std::move(a));
     }
+    for (const int i : {(int)kLabel, (int)kHint}) { // the size of what's lit, and what to do
+        if (shot::Empty(k.box[i])) continue;
+        Access::Item a;
+        a.id = (uint32_t)(kBtnWords + i), a.name = i == kLabel ? k.label : std::wstring(k.hint), a.px = onScreen(k.box[i]);
+        items.push_back(std::move(a));
+    }
+    p.access->Publish(std::move(items), 0);
 }

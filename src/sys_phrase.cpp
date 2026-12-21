@@ -20,6 +20,7 @@ struct Listener::Impl {
     std::mutex mu;
     std::condition_variable cv;
     bool stop = false, ended = false, on = false;
+    ULONGLONG deadAt = 0, hitAt = 0; // when its thread gave up, 0 while it runs; when the phrase was last heard
     std::wstring phrase, why;
 };
 
@@ -30,6 +31,9 @@ using namespace winrt::Windows::Media::SpeechRecognition;
 constexpr auto kEndSilence = std::chrono::milliseconds(500); // shorter cut the phrase off mid-word: most tries came back rejected
 constexpr auto kStayOn = std::chrono::hours(24); // a session listens this long before Windows ends it, then it starts again
 constexpr auto kRetry = std::chrono::seconds(2); // a session that ended badly waits this long before trying again
+constexpr ULONGLONG kTryAgainMs = 30000; // one that couldn't start tries again this often: the setting it needs may be on by now
+constexpr ULONGLONG kEchoMs = 3000; // heard again this soon, it's the same wish
+constexpr int kLeadUsualMs = 1500, kLeadMaxMs = 5000; // saying it and the silence after; a start further back than this isn't believed
 constexpr HRESULT kPrivacy = (HRESULT)0x80045509; // speech privacy policy not accepted
 
 std::wstring Trimmed(std::wstring s) {
@@ -38,8 +42,27 @@ std::wstring Trimmed(std::wstring s) {
     return s;
 }
 
+int LeadMs(const SpeechRecognitionResult& r) { // how long ago the phrase began
+    try {
+        auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(winrt::clock::now() - r.PhraseStartTime()).count();
+        if (ms > 0 && ms <= kLeadMaxMs) return (int)ms;
+    } catch (winrt::hresult_error const&) { // not told: the usual
+    }
+    return kLeadUsualMs;
+}
+
+struct Gone { // however the thread ends, it's no longer listening and may be tried again
+    std::shared_ptr<Listener::Impl> s;
+    ~Gone() {
+        std::lock_guard<std::mutex> lock(s->mu);
+        s->on = false;
+        s->deadAt = GetTickCount64();
+    }
+};
+
 void Run(std::shared_ptr<Listener::Impl> s, std::wstring phrase, HWND notify, UINT msg) {
     winrt::init_apartment(winrt::apartment_type::multi_threaded);
+    Gone gone{s};
     try {
         SpeechRecognizer rec;
         auto words = winrt::single_threaded_vector<winrt::hstring>({winrt::hstring(phrase)});
@@ -53,11 +76,17 @@ void Run(std::shared_ptr<Listener::Impl> s, std::wstring phrase, HWND notify, UI
         rec.Timeouts().EndSilenceTimeout(kEndSilence);
         SpeechContinuousRecognitionSession session = rec.ContinuousRecognitionSession();
         session.AutoStopSilenceTimeout(kStayOn);
-        auto heard = session.ResultGenerated(winrt::auto_revoke, [notify, msg](auto&&, SpeechContinuousRecognitionResultGeneratedEventArgs const& a) {
+        auto heard = session.ResultGenerated(winrt::auto_revoke, [s, notify, msg](auto&&, SpeechContinuousRecognitionResultGeneratedEventArgs const& a) {
             SpeechRecognitionResult r = a.Result();
             // a made-up word like "astra" never scores above low, even said clearly: other speech comes back rejected
-            if (r.Status() == SpeechRecognitionResultStatus::Success && r.Confidence() != SpeechRecognitionConfidence::Rejected && !r.Text().empty())
-                PostMessageW(notify, msg, 0, 0);
+            if (r.Status() != SpeechRecognitionResultStatus::Success || r.Confidence() == SpeechRecognitionConfidence::Rejected || r.Text().empty()) return;
+            {
+                std::lock_guard<std::mutex> lock(s->mu);
+                ULONGLONG now = GetTickCount64();
+                if (s->stop || (s->hitAt && now - s->hitAt < kEchoMs)) return;
+                s->hitAt = now;
+            }
+            PostMessageW(notify, msg, (WPARAM)LeadMs(r), 0);
         });
         auto over = session.Completed(winrt::auto_revoke, [s](auto&&, auto&&) {
             std::lock_guard<std::mutex> lock(s->mu);
@@ -68,6 +97,7 @@ void Run(std::shared_ptr<Listener::Impl> s, std::wstring phrase, HWND notify, UI
         {
             std::lock_guard<std::mutex> lock(s->mu);
             s->on = true;
+            s->why.clear();
         }
         std::unique_lock<std::mutex> lock(s->mu);
         while (!s->stop) {
@@ -95,9 +125,10 @@ void Run(std::shared_ptr<Listener::Impl> s, std::wstring phrase, HWND notify, UI
         s->why = hr == kPrivacy ? L"Turn on speech recognition in Windows Settings › Privacy › Speech"
                  : hr == E_ACCESSDENIED ? L"Let desktop apps use your microphone in Windows Settings › Privacy › Microphone"
                                         : L"Your microphone couldn't be listened to";
+    } catch (...) { // out of memory comes as another kind: the app must not go down for it
+        std::lock_guard<std::mutex> lock(s->mu);
+        s->why = L"Your microphone couldn't be listened to";
     }
-    std::lock_guard<std::mutex> lock(s->mu);
-    s->on = false;
 }
 
 }
@@ -109,13 +140,17 @@ Listener::~Listener() { Stop(); }
 void Listener::Start(const std::wstring& phrase, HWND notify, UINT msg) {
     std::wstring p = Trimmed(phrase);
     if (p.empty()) return Stop();
+    std::wstring why; // a new try keeps saying what was wrong until it listens
     if (impl) {
         std::lock_guard<std::mutex> lock(impl->mu);
-        if (impl->phrase == p && !impl->stop) return; // already listening for it
+        if (impl->phrase == p && !impl->stop) {
+            if (!impl->deadAt || GetTickCount64() - impl->deadAt < kTryAgainMs) return; // already listening for it, or failed a moment ago
+            why = impl->why;
+        }
     }
     Stop();
     impl = std::make_shared<Impl>();
-    impl->phrase = p;
+    impl->phrase = p, impl->why = why;
     std::thread(Run, impl, p, notify, msg).detach(); // the engine starts in a moment or two: the ui doesn't wait
 }
 

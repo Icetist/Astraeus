@@ -7,6 +7,7 @@
 #include "faces.h"
 #include "faces_state.h"
 #include "glyphs.h"
+#include "mem.h"
 #include "chrome.h"
 #include "starfall.h"
 #include "version.h"
@@ -31,7 +32,9 @@ constexpr UINT kForcedCheckMs = 600; // how soon a pill brought up over a game i
 constexpr int kGreetTries = 20; // the gpu or the shell not ready yet: a few more seconds of tries
 constexpr LONG kGreetSlack = 2; // pixels the cursor may drift (a touchpad's jitter) before it counts as moving
 constexpr UINT kTrimMs = 3000; // a resting pill this long after its last whole frame: hand back what startup and the drop left behind
+constexpr int kMemSecs = 10; // how often to look whether memory is running out
 constexpr UINT kFollowMs = 120; // every screen mode, open: how often to look which screen the cursor is on
+constexpr float kBarsWake = 0.02f; // the visualizer's level that counts as sound
 constexpr UINT kDodgeMs = 4000; // a middle click or a flick: the pill aside at least this long
 constexpr UINT kDodgeHoldMs = 400; // alt held: aside while it's held, and a moment after
 constexpr UINT kDodgeTickMs = 150; // while aside: is the mouse still on its spot, is alt still down
@@ -59,11 +62,15 @@ constexpr float kShadeRate = 5; // the tint eases over in about a second
 constexpr double kSkyWrap = 100000; // seconds before the sky's clock wraps: float keeps ~10 ms precision that far
 constexpr float kOrbFps = 20; // starfall's drifting orb: frames per second while it's the only thing moving
 
+double QpcSeconds(double ticks) {
+    static const double freq = [] { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return (double)f.QuadPart; }();
+    return ticks / freq;
+}
+
 double Seconds() {
-    static LARGE_INTEGER freq = [] { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return f; }();
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
-    return (double)now.QuadPart / (double)freq.QuadPart;
+    return QpcSeconds((double)now.QuadPart);
 }
 
 }
@@ -137,10 +144,15 @@ bool Drawer::Create(HINSTANCE instance) {
     desk = std::make_unique<DeskPill>(model);
     if (desk->Create()) {
         desk->onOpen = [this] { Open(); };
+        desk->onTidy = [this] {
+            if (!desk->Up()) trimOwed = true; // it has gone, its buffers too
+            TidyDesk();
+        };
         desk->onDrag = [this] { DropEnter(); }; // a file dragged over it: down onto the shelf
         desk->onEdit = [this] { DeskEdit(); };
         desk->onDodge = [this](bool held) { DodgeFrom(held, desk->Window()); };
         desk->onDone = [this] {
+            trimOwed = true; // the editor's full-screen buffers
             SyncHide();
             if (deskOn != model.WatchesDesk()) WatchDesk();
             else OnDeskTimer();
@@ -269,7 +281,7 @@ void Drawer::Resize(float hDip, bool topmost) {
                  SWP_NOACTIVATE | (topmost ? 0 : SWP_NOZORDER)); // only re-raise z-order when opening
     // a narrower window for the pill would move what's on screen when it grows into the panel: the pill would jump aside for a frame.
     // so the window keeps its width and a region makes everything beside the pill click-through; opening just lifts the region
-    if (dodging && !opened) { // stepped aside: nothing of it shows, and every click goes to what's under it
+    if (dodging && !opened && !alarmBanner) { // an alarm's banner still comes down. stepped aside: nothing of it shows, and every click goes to what's under it
         if (!rgnOn || !IsRectEmpty(&rgnRect)) {
             HRGN rg = CreateRectRgn(0, 0, 0, 0);
             if (rg && SetWindowRgn(hwnd, rg, TRUE)) rgnOn = true, rgnRect = {};
@@ -428,6 +440,7 @@ void Drawer::Close() {
         if (GetForegroundWindow() == hwnd && keysFrom && IsWindow(keysFrom)) SetForegroundWindow(keysFrom);
     }
     ui.Unfocus();
+    if (opened) trimOwed = true; // the pages' leftovers
     KillTimer(hwnd, kFollowTimer);
     if (cfg.gpuIdleSec > 0) SetTimer(hwnd, kReleaseTimer, (UINT)cfg.gpuIdleSec * 1000 + 1000, nullptr); // freed, or trimmed if the pill stays
     KillTimer(hwnd, kCloseTimer);
@@ -506,6 +519,21 @@ void Drawer::Answer() {
     SyncStay();
 }
 
+bool Drawer::Settled() const {
+    return !opened && !peeking && !alarmBanner && !dragging && !armed && !stage && !studio && !shotPick && !shotEdit && !(desk && desk->Editing()) && spring.value == spring.target;
+}
+
+void Drawer::LowMemory() {
+    Log(L"memory is running low");
+    model.clip.LowMemory(); // what a game's recording keeps goes to the disk from here
+    if (!Settled()) return; // never under an open panel: it lets go as it closes
+    if (!MainShown()) {
+        if (ctx) FreeDev();
+    } else if (!(devWide && RenewDev())) {
+        TrimDev(); // the resting pill stays, as after a panel
+    }
+}
+
 void Drawer::OnSecond() {
     RecTick(); // a recording's chip counts up
     if (!eco && wantH <= kStrip + 0.01f && GetTickCount64() - bornAt >= kWarmMs) sys::SetEco(eco = true); // the launch rush is over: closed, it goes back to the efficient cores
@@ -544,15 +572,21 @@ void Drawer::OnSecond() {
     RetryHud();
     if (deskOn != model.WatchesDesk()) WatchDesk(); // the switch in settings was flipped
     if (deskOn && (model.appsTheme != 0) != lookAppsOn) lookAppsOn = model.appsTheme != 0, OnDeskTimer(); // the over-apps theme: on now, not at the next window event
-    if (deskOn && (model.appsTheme || model.AnyLong()) && !Unseen() && ++deskRecheck >= kDeskRecheckSecs) deskRecheck = 0, OnDeskTimer();
+    if (deskOn && (model.appsTheme || model.AnyLong()) && !Unseen() && ++deskRecheck >= kDeskRecheckSecs) deskRecheck = 0, OnDeskTimer(false);
     SyncThemeNow();
     SyncEvery();
+    MarkTick();
     SyncDesk();
     if (desk && !Unseen()) desk->Second(); // locked or dark: no screen reads and no refreshes for nobody
     for (auto& d : extraDesks) if (d && !Unseen()) d->Second();
     bool smallUp = island && model.pillAlways, longUp = desk && desk->Up();
     auto onPill = [&](int kind) { return (smallUp && (model.pillLeft == kind || model.pillRight == kind)) || (longUp && std::find(model.deskItems.begin(), model.deskItems.end(), kind) != model.deskItems.end()); };
     model.SetPillMeters(!Unseen() && onPill(Model::kWGpu), !Unseen() && (onPill(Model::kWCpu) || onPill(Model::kWRam))); // only while one shows: the gpu counter closes the moment none does
+    if (++memTick >= kMemSecs) {
+        memTick = 0;
+        if (mem::Look()) LowMemory();
+    }
+    if (warmTrim && GetTickCount64() - bornAt >= kWarmMs && Settled()) warmTrim = trimOwed = false, gfx::GiveBack(); // what the launch left behind, once its rush is over: any sooner and the first frames fault it all back in
     if (!opened) {
         SyncStay();
         if (island && Bubble() != bubbleNow) Resize(wantH, false); // the bubble came or went: the live region follows
@@ -561,6 +595,10 @@ void Drawer::OnSecond() {
             if (sig != pillSig) {
                 pillSig = std::move(sig);
                 Redraw();
+            } else if (model.pillMusic && model.vizOn && model.hasTrack && model.track.playing && *std::max_element(std::begin(islandBars), std::end(islandBars)) < kBarsWake) { // a silence let the bars rest: is the sound back
+                float l = 0, r = 0;
+                model.Levels(l, r);
+                if (std::sqrt((l + r) / 2) > kBarsWake) Redraw();
             }
         }
         if (island && model.pillAlways && (model.pillLeft == Model::kWWeather || model.pillRight == Model::kWWeather)) model.Prefetch(); // a no-op while the forecast is fresh
@@ -674,6 +712,7 @@ bool Drawer::Peek(const std::wstring& title, const std::wstring& detail, int ico
     }
     peekLevel = -1; // a notice, not the hud's bar
     peekLive = false, peekFile.clear(), peekShot.clear(), peekRec.clear(); // a download's pill says so after
+    peekAct = kActNone, peekActHot = false, peekActR = {}; // a chip belongs to the pill it came with
     peekIcon = icon;
     peekTitle = title;
     peekDetail = detail;
@@ -696,35 +735,131 @@ bool Drawer::Peek(const std::wstring& title, const std::wstring& detail, int ico
 
 constexpr int kGameCueDelayMs = 1500; // the start sound waits for the game's own audio to come up
 
-void Drawer::ClipStarted(int secs) {
+namespace {
+constexpr wchar_t kClipRetry[] = L"Clip not saved: tap to try again";
+constexpr UINT kClipRetryMs = 15000; // that pill stays longer: there's something to do about it
+
+std::wstring ClipLength(int secs) { return secs >= 60 && secs % 60 == 0 ? std::to_wstring(secs / 60) + L" min" : std::to_wstring(secs) + L" s"; }
+
+std::wstring ClipGame(const std::wstring& file) { // its folder has the game's name
+    const size_t end = file.find_last_of(L'\\');
+    if (end == std::wstring::npos || end == 0) return L"the game";
+    const size_t from = file.find_last_of(L'\\', end - 1);
+    return file.substr(from == std::wstring::npos ? 0 : from + 1, end - (from == std::wstring::npos ? 0 : from + 1));
+}
+}
+
+ClipMark::Look Drawer::MarkLook() const {
+    constexpr float kFill = 0.94f, kDot = 0.18f;
+    const Theme t = Shell(); // solid under glass too: nothing is blurred over a game
+    ClipMark::Look l;
+    l.fill = t.bg, l.fill.a = kFill;
+    l.edge = t.hairTop, l.dot = t.accent.Alpha(kDot), l.icon = t.accentHi, l.text = t.text, l.dim = t.textDim;
+    l.scale = scale;
+    return l;
+}
+
+namespace {
+ClipMark::Words SavingMark(int secs, int after) { // secs: all of the clip, the after ones too
+    if (after) return {ClipMark::kSaving, L"Clip on its way", L"Recording " + std::to_wstring(after) + L" s more"};
+    return {ClipMark::kSaving, L"Saving the last " + ClipLength(secs), {}};
+}
+
+ClipMark::Words SavedMark(int secs) { return {ClipMark::kSaved, L"Clip saved  ·  " + ClipLength(secs), {}}; }
+}
+
+void Drawer::MarkTick() {
+    constexpr int kMarkAfterSecs = 5; // recording has just begun and the game is busy: not then
+    if (!model.clip || !model.clipMark) {
+        markSecs = 0;
+        return saveMark.Rest();
+    }
+    if (!(overFull || hidden) || ++markSecs < kMarkAfterSecs) return; // the pill can be seen: it says it
+    markSecs = kMarkAfterSecs;
+    const int secs = model.clipSecs + model.clipAfter;
+    std::vector<ClipMark::Words> all = {SavingMark(secs, model.clipAfter), SavedMark(secs)};
+    if (const int most = model.ClipKeep() + model.clipAfter; most != secs) { // the long clip's key is set
+        if (!model.clipAfter) all.push_back(SavingMark(most, 0)); // else it's the same words
+        all.push_back(SavedMark(most));
+    }
+    saveMark.Ready(std::move(all), MarkLook());
+}
+
+bool Drawer::ClipNews(const ClipMark::Words& w, bool mute) {
+    if (opened || peeking || alarmBanner || !(overFull || hidden)) return false; // the pill can be seen, or is up already
+    if (hidden && stage) return true; // the fullscreen player is astraeus' own: never covered
+    if (model.clipMark && CanShowOver()) saveMark.Show(w, MarkLook(), mon, edgeNow, model.reduceMotion != 0);
+    else if (mute) sys::cues::Play(sys::cues::kFailed, model.cueStyle, model.cueVol); // it can't be seen: heard instead
+    return true;
+}
+
+void Drawer::ClipStarted(int secs, int after) { // the key was heard. nothing is called saved before the file is there
     const GameLog::Session& s = model.games.Now();
-    model.clipSavedAt = GetTickCount64();
-    ++model.clipsSaving; // ClipDone answers every one, written or not
-    sys::cues::Play(sys::cues::kClipSaved, model.cueStyle, model.cueVol); // always: in a game the pill may not be seen
-    std::wstring span = secs >= 60 && secs % 60 == 0 ? std::to_wstring(secs / 60) + L" min" : std::to_wstring(secs) + L" s";
-    Peek(model.clipAfter ? L"Clip on its way" : L"Clip saved", (model.clipAfter ? L"Recording " + std::to_wstring(model.clipAfter) + L" s more, then " : L"The last ") + span + L" of " + (s.name.empty() ? std::wstring(L"the game") : s.name),
-         glyph::Pad, Model::kPgGames, s.cover, s.exe, true);
+    const std::wstring& name = model.clip.FromLast() ? model.clip.LastName() : s.name; // another game may have begun since the one it's of
+    const std::wstring of = name.empty() ? std::wstring(L"the game") : name;
+    const bool same = name == s.name;
+    if (ClipNews(SavingMark(secs, after), false)) return; // the saved clip is heard
+    Peek(after ? std::wstring(L"Clip on its way") : L"Saving the last " + ClipLength(secs), after ? L"Recording " + std::to_wstring(after) + L" s more, then " + ClipLength(secs) + L" of " + of : of, glyph::Pad, Model::kPgGames, same ? s.cover : std::wstring(), same ? s.exe : std::wstring(), true);
 }
 
 void Drawer::ClipDone(bool saved, const std::wstring& text) {
     model.clipsSaving = (std::max)(model.clipsSaving - 1, 0);
-    if (saved) { // already heard and seen when the key was pressed: the file is just counted now
-        model.games.AddClip();
+    if (saved) { // the finished file is on the disk
         model.lastClip = text;
+        model.clipSavedAt = GetTickCount64();
         ++model.clipsEpoch;
+        constexpr double kNearly = 0.25; // a clip opens on a keyframe, a little before what was asked for
+        const int secs = (std::max)((int)(sys::clip::SavedSecs(text) + kNearly), 1);
+        const std::wstring game = ClipGame(text);
+        const GameLog::Session& s = model.games.Now();
+        const bool same = sys::clips::SafeName(s.name) == game;
+        if (same) model.games.AddClip(); // not the game that began since
+        model.clipNot.clear();
+        sys::cues::Play(sys::cues::kClipSaved, model.cueStyle, model.cueVol); // always: in a game the pill may not be seen
+        if (!ClipNews(SavedMark(secs), false))
+            Peek(L"Clip saved", ClipLength(secs) + L" of " + game + (sys::clip::SavedMute(text) ? L", the game gave no sound" : L""), glyph::Pad, Model::kPgGames, same ? s.cover : std::wstring(), same ? s.exe : std::wstring(), true); // takes the place of the one that said it was being saved
     } else {
+        model.clipNot = L"Clip not saved. " + text, model.clipNotAt = GetTickCount64();
+        const bool held = sys::clip::Held() > 0, again = held && !model.keyOnly; // there a tap does nothing
         sys::cues::Play(sys::cues::kFailed, model.cueStyle, model.cueVol);
-        Peek(L"Clip not saved", text, glyph::Pad, Model::kPgGames, {}, {}, true);
+        if (ClipNews({ClipMark::kFailed, held ? L"Not saved: the next save tries again" : L"Clip not saved", text}, false)) {} // a mark can't be tapped, but the key writes the kept ones too
+        else if (Peek(again ? kClipRetry : L"Clip not saved", text, glyph::Pad, Model::kPgGames, {}, {}, true) && again && !opened) SetTimer(hwnd, kPeekTimer, kClipRetryMs, nullptr);
     }
     if (opened && page == Model::kPgGames) Redraw();
 }
 
+void Drawer::AskGame() {
+    const std::wstring& exe = model.games.AskExe();
+    if (!model.gamePill || exe.empty()) return;
+    if (Peek(model.games.AskName(), L"Record clips of this?", glyph::Pad, Model::kPgGames, {}, exe, true)) peekAct = kActRecord, peekActId = exe; // never by itself: only the chip marks it
+}
+
+void Drawer::PeekAnswer() {
+    const int act = peekAct;
+    const std::wstring id = peekActId;
+    peekAct = kActNone, peekActHot = false, peekActR = {};
+    if (act == kActNotGame) {
+        const std::wstring name = peekTitle;
+        model.NotAGame(id);
+        Peek(name, L"Not a game: it won't be recorded", glyph::Close, Model::kPgGames, {}, {}, true); // the games page lists it as hidden, to bring back
+    } else if (act == kActRecord && id == model.games.AskExe()) {
+        model.games.Mark(id, model.games.AskName()); // the next second starts its session and its own pill
+        Peek(model.games.AskName(), L"Its clips are recorded from now on", glyph::Pad, Model::kPgGames, {}, id, true);
+    }
+    Redraw();
+}
+
 void Drawer::GameEvent(int event) {
+    if (event == GameLog::kAsk) {
+        AskGame();
+        return;
+    }
     bool started = event == GameLog::kStarted;
     if (!started && !opened) afterGame = true;
     const GameLog::Session& s = started ? model.games.Now() : model.games.Last();
     bool seen = false;
     if (started ? model.gamePill : model.gameSummary) seen = Peek(s.name, started ? L"Game detected" : L"Played " + GameLog::Span(s.secs), glyph::Pad, Model::kPgGames, s.cover, s.exe, true); // over a fullscreen app too: it's the game's own news
+    if (started && seen) peekAct = kActNotGame, peekActId = s.id; // a program taken for a game by mistake is put right from its own pill
     if ((started ? model.cueOn : model.cueOff) && (model.cueAlways || !seen)) // a game holding the whole screen hides the pill: the sound says it instead
         sys::cues::Play(started ? sys::cues::kGameOn : sys::cues::kGameOff, model.cueStyle, model.cueVol, started ? kGameCueDelayMs : 0); // a game opening its audio as it starts can cut off a sound already playing: this one waits for it
     if (opened && page == Model::kPgGames) Redraw();
@@ -756,7 +891,7 @@ std::wstring Bytes(double b) { // 845 KB, 12.4 MB, 1.21 GB
 
 void Drawer::DownloadNews(bool finished) {
     constexpr UINT kLiveMs = 2500; // its pill stays while the download keeps coming, and goes this long after it stops
-    if (!model.downloadPill || model.quiet || opened) return; // open, the panel isn't pulled to another page for it
+    if (!model.downloadPill || model.quiet || opened || model.HaloHas(Model::kLiveDownload)) return; // open, the panel isn't pulled to another page for it
     sys::downloads::Done d;
     if (finished && model.downloads.TakeDone(d)) {
         if (Peek(L"Downloaded", d.name, glyph::DownloadDone)) peekFile = d.path; // a tap shows it in its folder
@@ -791,7 +926,7 @@ void Drawer::MeetCheck() {
     constexpr int64_t kLeadSec = 5 * 60, kLateSec = 60; // told this long before it starts, and still told if it began a moment ago
     constexpr int kLookEvery = 10; // seconds between looks
     constexpr size_t kSaidMost = 64;
-    if (!model.meetPill) return;
+    if (!model.meetPill || model.HaloHas(Model::kLiveMeet)) return;
     ULONGLONG tick = GetTickCount64();
     if (model.cals.Linked() && tick - meetSynced > (ULONGLONG)sys::cal::Calendars::kEvery * 1000) { // kept fresh in the background while reminders are on
         meetSynced = tick;
@@ -918,6 +1053,23 @@ void Drawer::Log(const wchar_t* what) const {
     PerfWrite(line);
 }
 
+double Drawer::OnRefresh(double from) const {
+    constexpr double kPast = 0.001; // just after the refresh: the whole of it is left to draw in
+    double period = 1 / hz, base = lastFrame;
+    DWM_TIMING_INFO ti = {sizeof(ti)};
+    if (SUCCEEDED(DwmGetCompositionTimingInfo(nullptr, &ti)) && ti.qpcRefreshPeriod > 0 && ti.qpcVBlank > 0)
+        period = QpcSeconds((double)ti.qpcRefreshPeriod), base = QpcSeconds((double)ti.qpcVBlank) + kPast;
+    return base + std::ceil((from - base) / period) * period;
+}
+
+void Drawer::ArmGlass(UINT refreshes) { // counted from the frame's start: timed from its end, each one lasted its refreshes and its own drawing, and slid against the screen
+    double want = lastFrame + (refreshes - 0.5) / hz; // half a refresh early: a late wake-up doesn't push it on to the next one
+    double at = OnRefresh((std::max)(want, Seconds()));
+    LARGE_INTEGER due;
+    due.QuadPart = -(LONGLONG)((std::max)(0.0, at - Seconds()) * 1e7); // relative, 100 ns units; zero is already due
+    SetWaitableTimer(frameWait, &due, 0, nullptr, nullptr, FALSE);
+}
+
 void Drawer::Govern(bool fast, double gap) {
     bool steady = fast && lastFast && gap > 0 && gap < 3.5 * fastSync / hz; // unbroken animation only; one long stall (a disk hiccup, a drag) isn't the machine's pace
     lastFast = fast;
@@ -994,6 +1146,7 @@ LRESULT Drawer::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         }
         if (peeking) { // a notification pill: a click opens the panel, hovering only lights it
             TrackLeave();
+            if (const bool hot = peekAct != kActNone && !opened && Inside(peekActR, p); hot != peekActHot) peekActHot = hot, Redraw();
             return 0;
         }
         if (!opened && !islandLook && spring.value < 1) { // on the closed strip; the island handles its own hover
@@ -1025,6 +1178,7 @@ LRESULT Drawer::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         armed = false;
         islandHot = false;
         alarmHot = 0;
+        if (peekActHot) peekActHot = false, Redraw();
         input.mouse = {-1e6f, -1e6f}; // park offscreen to clear hover
         SyncRailKeys(false); // off the panel: the arrows go back at once, not on the next frame
         if ((opened || island) && !dragging && GetCapture() != hwnd && !(opened && Pinned())) { // pinned: it stays open
@@ -1124,7 +1278,7 @@ LRESULT Drawer::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         } else if (wp == kCloseTimer) {
             if (!dragging && GetCapture() != hwnd && !MouseIn() && !(island && !opened && Stays()) && !(opened && Pinned()) && !(alarmBanner && !opened) && tourStep < 0) Close(); // the tour keeps it open until it's done
         } else if (wp == kTrimTimer) {
-            if (island && !opened && !peeking && !alarmBanner && !dragging && !(devWide && RenewDev())) gfx::GiveBack(); // a resting pill, only its bars move: idle pages go back; after the panel, a fresh device too. d2d's caches stay: cleared under live brushes, the media page's glows came back flat
+            if (island && !opened && !peeking && !alarmBanner && !dragging && !(devWide && RenewDev()) && trimOwed) trimOwed = false, gfx::GiveBack(); // a resting pill, only its bars move: idle pages go back; after the panel, a fresh device too. d2d's caches stay: cleared under live brushes, the media page's glows came back flat
         } else if (wp == kReleaseTimer) {
             if (!opened && !peeking && !alarmBanner && spring.value <= 0) FreeDev(); // free gpu after idle
             else if (!opened && !peeking && !alarmBanner && !dragging && !(devWide && RenewDev())) TrimDev(); // the pill keeps drawing on a fresh device; if one can't be made, the old one just drops its caches
@@ -1160,6 +1314,10 @@ LRESULT Drawer::Handle(UINT msg, WPARAM wp, LPARAM lp) {
             else if (Inside(alarmDismissR, p) && model.DismissAlarm()) EndAlarmBanner();
             return 0;
         }
+        if (peeking && !opened && peekAct != kActNone && Inside(peekActR, ToDip(lp))) { // the pill's chip answers it, like the alarm's buttons: even with the shortcut only
+            PeekAnswer();
+            return 0;
+        }
         if (!opened && model.keyOnly) return 0; // only the shortcut opens it: a click on the strip, the pill or a notification does nothing
         if (peeking && !opened && (!peekShot.empty() || !peekRec.empty())) { // a capture's pill: the picture into the editor, the recording into the studio
             std::wstring shot = peekShot, rec = peekRec;
@@ -1167,6 +1325,15 @@ LRESULT Drawer::Handle(UINT msg, WPARAM wp, LPARAM lp) {
             Close();
             if (!shot.empty()) OpenShot(shot);
             else OpenStudio(rec);
+            return 0;
+        }
+        if (peeking && !opened && peekTitle == kClipRetry) { // a clip that couldn't be written: once more, it's kept for a minute
+            if (const int n = sys::clip::Again(); n > 0) {
+                model.clipsSaving += n;
+                Peek(L"Saving clip", L"Trying again", glyph::Pad, Model::kPgGames, {}, {}, true);
+            } else {
+                Peek(L"Clip not saved", L"It couldn't be kept any longer", glyph::Pad, Model::kPgGames, {}, {}, true);
+            }
             return 0;
         }
         if (peeking && !opened && !peekFile.empty()) { // a finished download's pill: its file, picked out in its folder
@@ -1327,12 +1494,30 @@ LRESULT Drawer::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         if (opened && page == Model::kPgGames) Redraw();
         return 0;
     case WM_APP_CLIP: {
-        if (wp == 2) { // the shortcut was just pressed: heard and seen at once
-            ClipStarted((int)lp);
+        if (wp == kClipAnswered) { // a start was answered: the recorder is taken in now, not at the next second
+            model.ClipSync();
+            if (opened && page == Model::kPgGames) Redraw();
+            return 0;
+        }
+        if (wp == kClipSaving) { // the shortcut was just pressed: heard and seen at once
+            ClipStarted(LOWORD(lp), HIWORD(lp));
+            return 0;
+        }
+        if (wp == kClipKeyTaken) { // the game started and a clip key couldn't be held: said now, not found out when the moment's gone
+            if (model.clipKeyClash && !ClipNews({ClipMark::kFailed, L"Clip shortcut taken", model.ClipKeysTaken() + L": pick another in Games"}, true))
+                Peek(L"Clip shortcut taken", model.ClipKeysTaken() + L": pick another in Games", glyph::Pad, Model::kPgGames, {}, {}, true);
             return 0;
         }
         std::unique_ptr<std::wstring> text(reinterpret_cast<std::wstring*>(lp)); // ours to free
-        ClipDone(wp == 1, text ? *text : std::wstring());
+        if (wp == kClipNothing || wp == kClipTrouble) { // a key that can't do anything says why, and so does a game that can't be recorded
+            if (wp == kClipNothing) model.clipNot = L"No clip saved. " + (text ? *text : std::wstring()), model.clipNotAt = GetTickCount64();
+            if (wp == kClipNothing) sys::cues::Play(sys::cues::kFailed, model.cueStyle, model.cueVol); // in a game the pill may not be seen
+            if (!ClipNews({ClipMark::kFailed, wp == kClipNothing ? L"No clip saved" : L"Not recording", text ? *text : std::wstring()}, wp == kClipTrouble))
+                Peek(wp == kClipNothing ? L"No clip saved" : L"Not recording", text ? *text : std::wstring(), glyph::Pad, Model::kPgGames, {}, {}, true);
+            if (opened && page == Model::kPgGames) Redraw();
+            return 0;
+        }
+        ClipDone(wp == kClipWritten, text ? *text : std::wstring());
         return 0;
     }
     case WM_APP_SHOTTEXT:
@@ -1348,7 +1533,9 @@ LRESULT Drawer::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         ++model.clipsEpoch;
         if (wp == 2) { // a small copy for a chat: onto the clipboard from here, as the studio would have
             bool copied = sys::clips::Copy(hwnd, said);
-            Peek(copied ? L"Small copy ready" : L"It couldn't be copied", copied ? L"Copied. Paste it into Discord" : L"Open the clip again to try once more", glyph::Pad, Model::kPgGames);
+            Peek(copied ? L"Small copy ready" : L"It couldn't be copied", copied ? L"Copied. Paste it into a chat" : L"Open the clip again to try once more", glyph::Pad, Model::kPgGames);
+        } else if (wp == 3) {
+            Peek(L"Small copy not made", said.empty() ? L"Open the clip again to try once more" : said, glyph::Pad, Model::kPgGames);
         } else {
             Peek(wp ? L"Clip saved" : L"Clip not saved", said, glyph::Pad, Model::kPgGames);
         }
@@ -1356,14 +1543,14 @@ LRESULT Drawer::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_APP_PHRASE: // the phrase was heard: as the shortcut does, with its sound and pill
-        if (model.clip && !model.clip->Paused()) model.ClipSave();
+        if (model.clip && !model.clip->Paused()) model.ClipSave(false, (int)wp); // reaching back to before the words
         return 0;
     case WM_APP_INUSE: { // an app took the mic or the camera: a pill as it starts, a dot on the pill while it lasts
         std::vector<sys::inuse::User> now = model.inuse.Now();
         for (const sys::inuse::User& u : now) {
             auto was = std::find_if(inuseWas.begin(), inuseWas.end(), [&](const sys::inuse::User& w) { return w.name == u.name; });
             bool fresh = (u.mic && (was == inuseWas.end() || !was->mic)) || (u.cam && (was == inuseWas.end() || !was->cam));
-            if (!fresh || !model.inusePill || model.quiet || opened) continue; // open, the panel isn't pulled to another page for it
+            if (!fresh || !model.inusePill || model.quiet || opened || model.HaloHas(Model::kLiveInUse)) continue; // open, the panel isn't pulled to another page for it
             Peek(u.name, u.cam && u.mic ? L"Using your camera and microphone" : u.cam ? L"Using your camera" : L"Using your microphone", u.cam ? glyph::Camera : glyph::Mic);
             break; // one at a time
         }
@@ -1638,7 +1825,7 @@ LRESULT Drawer::Handle(UINT msg, WPARAM wp, LPARAM lp) {
                 if (model.clipKeyWhich == 1) model.SetPref(model.clipKey, L"ClipKey", combo);
                 else if (model.clipKeyWhich == 2) model.SetPref(model.clipKeyPause, L"ClipKeyPause", combo);
                 else model.SetPref(model.clipKeyLong, L"ClipKeyLong", combo); // set or cleared, memory follows: the recorder starts again with it
-                if (model.clip) model.ClipKeys(true);
+                if (model.clipKeysOn) model.ClipKeys(true);
             }
             model.clipKeyWhich = 0;
             Redraw();
@@ -1746,7 +1933,8 @@ LRESULT Drawer::Handle(UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         if ((int)wp == Model::kClipPauseId) { // pause or go on recording
-            if (model.clip) model.clip->Pause(!model.clip->Paused());
+            if (model.clip) model.clip.Pause(!model.clip->Paused());
+            else model.ClipNothing();
             Redraw();
             return 0;
         }
@@ -1760,9 +1948,14 @@ LRESULT Drawer::Handle(UINT msg, WPARAM wp, LPARAM lp) {
                 Redraw();
                 return 0;
             }
-            pillAway = !pillAway;
-            if (pillAway) Dodge(0);
-            else EndDodge();
+            if (dodging && pillAway) {
+                pillAway = false;
+                EndDodge();
+            } else { // read by Dodge: nothing but the shortcut brings it back
+                pillAway = true;
+                Dodge(0);
+                pillAway = dodging; // refused while the panel, a drag or the player is up: then it isn't put away
+            }
             return 0;
         }
         if ((int)wp != kRailKeyPrev && (int)wp != kRailKeyNext) break;
@@ -1790,9 +1983,12 @@ LRESULT Drawer::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         Redraw();
         return 0;
     case WM_WTSSESSION_CHANGE:
-        if (wp == WTS_SESSION_LOCK) locked = true;
-        else if (wp == WTS_SESSION_UNLOCK) {
+        if (wp == WTS_SESSION_LOCK) {
+            locked = true;
+            model.clip.Suspend(sys::clip::kLocked, true); // nor is the microphone heard meanwhile
+        } else if (wp == WTS_SESSION_UNLOCK) {
             locked = false;
+            model.clip.Suspend(sys::clip::kLocked, false);
             Place();
             if (desk) desk->OnDisplayChange(mon);
             for (auto& d : extraDesks) if (d) d->OnDisplayChange(d->Screen());
@@ -1800,11 +1996,13 @@ LRESULT Drawer::Handle(UINT msg, WPARAM wp, LPARAM lp) {
         }
         return 0;
     case WM_POWERBROADCAST:
+        if (wp == PBT_APMSUSPEND || wp == PBT_APMRESUMEAUTOMATIC || wp == PBT_APMRESUMESUSPEND) model.clip.Suspend(sys::clip::kAsleep, wp == PBT_APMSUSPEND); // the time asleep is no part of a clip
         if (wp == PBT_POWERSETTINGCHANGE) {
             const auto* s = reinterpret_cast<const POWERBROADCAST_SETTING*>(lp);
             if (s) OnPower(*s); // plugged in or out, battery percent; it ignores the rest
             if (s && s->PowerSetting == kDisplayState && s->DataLength >= sizeof(DWORD)) {
                 screenOff = *reinterpret_cast<const DWORD*>(s->Data) == 0; // 0 off, 1 on, 2 dimmed: dimmed still shows
+                model.clip.Suspend(sys::clip::kDark, screenOff);
                 if (!screenOff) {
                     Place();
                     if (desk) desk->OnDisplayChange(mon);
@@ -1881,8 +2079,14 @@ void Drawer::Frame() {
     }
     double now = Seconds();
     double gap = lastFrame > 0 ? now - lastFrame : 0; // the real interval, for the governor
-    float dt = (float)(std::min)(now - lastFrame, 0.05); // clamp so a stall doesn't jump the spring
-    if (lastFrame == 0) dt = 1 / 60.0f; // first frame, assume 60hz
+    double passed = lastFrame > 0 ? (std::min)(gap, 0.05) : 1 / 60.0; // clamp so a stall doesn't jump the spring; first frame, assume 60hz
+    if (glass) { // its frames are shown whole refreshes apart, however late each one woke
+        constexpr double kOffBeat = 0.25; // further off than this, it wasn't waiting for the refresh
+        double shown = std::round(passed * hz);
+        if (shown >= 1 && std::fabs(passed * hz - shown) < kOffBeat) passed = shown / hz;
+    }
+    float dt = (float)(lastFast ? passed : (std::min)(passed, 1 / hz)); // out of rest: one refresh's step, or everything starts with a jump
+    float uiDt = lastAmbient || model.mixerOpen ? (float)passed : dt; // the page's own glows and the mixer's meters run on slow frames: those aren't rest
     lastFrame = now;
 
     bool moving = !dragging && spring.Step(dt); // drag drives value directly
@@ -2009,11 +2213,11 @@ void Drawer::Frame() {
         else if (peeking) DrawPeek(h);
         else if (islandLook) { // bars bounce only while it shows and music plays
             pillPass = pillCached ? 2 : 0;
-            ambient = DrawPillNow(h, dt, now);
+            ambient = DrawPillNow(h, (float)passed, now); // the bars follow the music in real time, on slow frames too
             pillPass = 0;
         }
         else if (h > 24) { // too short for content, just shape
-            DrawBody(h, dt, now);
+            DrawBody(h, dt, uiDt, now);
             uiBusy = ui.Busy();
             ambient = ui.Ambient();
         }
@@ -2054,11 +2258,9 @@ void Drawer::Frame() {
     bool orb = (shellNow.stars || shellNow.chrome) && opened && !islandLook && !model.reduceMotion && h > 24; // starfall's orb and chrome's lights drift only while the open panel shows
     UINT orbSync = (UINT)(std::clamp)((int)std::lround(hz / kOrbFps), 1, 4); // ~20 fps; dxgi caps the interval at 4
     UINT calm = islandLook && !opened ? pillSync : orb && !ambient ? (std::max)(ambientSync, orbSync) : ambientSync; // ambient motion at ~30 fps, the orb alone ~20, the resting pill's little bars ~15
-    if (glass) { // no swapchain: the frame lands with the blur outline, a timer paces the next one
+    if (glass) { // no swapchain: the frame lands with the blur outline, a timer on the screen's beat paces the next one
         GlassPresent();
-        LARGE_INTEGER due;
-        due.QuadPart = -(LONGLONG)((typing ? 1 : fast ? fastSync : calm) * 1e7 / hz); // relative, 100 ns units
-        SetWaitableTimer(frameWait, &due, 0, nullptr, nullptr, FALSE);
+        ArmGlass(typing ? 1 : fast ? fastSync : calm);
         hr = S_OK;
     } else {
         hr = swap->Present(typing ? 1 : fast ? fastSync : (std::min)(calm, 4u), 0); // ambient-only motion runs at ~30 fps, the pill at ~15; a whole present: with dirty rects, a frame shown while the window is a sliver is never retired and the loop stalls
@@ -2069,6 +2271,7 @@ void Drawer::Frame() {
         return;
     }
     needsFrame = fast || ((ambient || orb) && h > 0.5f && !Unseen()); // otherwise go idle until next input; locked or dark: ambient motion waits too
+    lastAmbient = ambient && needsFrame;
     if (pillCached && islandLook && pillKey != trimKey) { // a new resting pill: tidy up once it has settled
         trimKey = pillKey;
         SetTimer(hwnd, kTrimTimer, kTrimMs, nullptr);

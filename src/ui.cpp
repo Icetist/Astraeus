@@ -67,7 +67,7 @@ bool Ui::KeyMove(uint32_t id, float& value, float step) {
 }
 
 void Ui::Mark(Role role, bool on, float value) {
-    if (nextHits.empty()) return;
+    if (blocked || nextHits.empty()) return; // blocked: no control was registered for this, the last one is another's
     Item& it = nextHits.back();
     it.role = role;
     it.on = on;
@@ -75,13 +75,13 @@ void Ui::Mark(Role role, bool on, float value) {
 }
 
 void Ui::Name(const std::wstring& name, const std::wstring& valueText) {
-    if (!listening || nextHits.empty()) return;
+    if (blocked || !listening || nextHits.empty()) return;
     nextHits.back().name = name;
     nextHits.back().valueText = valueText;
 }
 
 void Ui::NoStop() {
-    if (!nextHits.empty()) nextHits.back().stop = false;
+    if (!blocked && !nextHits.empty()) nextHits.back().stop = false;
 }
 
 void Ui::DrawFocus(Color ring, Color edge) {

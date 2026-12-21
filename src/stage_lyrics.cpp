@@ -12,7 +12,18 @@ constexpr double kInterlude = 4.0; // a gap this long between lines gets the bre
 constexpr double kManualSec = 2.5; // after a wheel scroll the lines wait this long, then glide back to the song
 constexpr float kHazeSigma = 0.11f; // blur of out-of-focus lines, as a share of the type size
 constexpr float kHazeRes = 0.5f; // baked at half resolution: it's a blur, nobody can tell, a quarter of the memory
+constexpr double kSweepMin = 0.08; // a word never lights faster than this, seconds
+constexpr double kSweepBase = 0.12, kSweepChar = 0.07; // how long a word of unknown length is sung: a start, and this much a letter
+constexpr float kHeldLong = 1.0f; // a word held longer than this makes the bloom swell
+constexpr double kSwellOut = 0.35; // and this long after it the bloom is back at rest
+constexpr size_t kSwellBack = 3; // words looked back on for a swell still fading
+constexpr float kBloom = 0.55f, kBloomRise = 0.2f; // the glow behind the sung line, and how much a held word adds
 constexpr int kBakesPerFrame = 3; // spreads a new song's baking over a few frames
+constexpr int kBakeBack = 3, kBakeAhead = 12; // lines around the sung one kept blurred: a whole song's worth is a lot of gpu memory
+constexpr int kBakeSeen = 2; // and this many past the lines on screen: scrolled away, or a tall column of small type
+constexpr float kUnderSize = 0.55f, kUnderLine = 1.2f, kUnderGap = 0.04f; // the second line: its type and the air above it as shares of the lead's size, its line height as a share of its own
+constexpr float kUnderDim = 0.62f; // and how much of the lead's strength it has
+constexpr int kBakeSlack = 4; // a texture goes only this much further out, so a line at the edge isn't baked again and again
 
 bool ReadsRtl(const std::wstring& s) { // the first letter with a direction decides: one arabic word doesn't turn an english line round
     for (wchar_t c : s) {
@@ -20,6 +31,20 @@ bool ReadsRtl(const std::wstring& s) { // the first letter with a direction deci
         if (iswalpha(c)) return false;
     }
     return false;
+}
+
+size_t SungWord(const std::vector<sys::Word>& words, double t) { // the last word that has started, the first if none has
+    size_t k = 0;
+    while (k + 1 < words.size() && words[k + 1].at <= t) ++k;
+    return k;
+}
+
+double WordSpan(const sys::LyricLine& l, size_t k) { // seconds word k takes to light, over by the next word's start
+    const sys::Word& w = l.words[k];
+    bool last = k + 1 >= l.words.size();
+    double room = (last ? l.end : l.words[k + 1].at) - w.at;
+    int chars = (last ? (int)l.text.size() : l.words[k + 1].offset) - w.offset;
+    return (std::max)(kSweepMin, (std::min)(room, w.held > 0 ? (double)w.held : kSweepBase + chars * kSweepChar));
 }
 
 }
@@ -70,15 +95,16 @@ bool LyricView::Lay(Piece& pc, const std::wstring& text, IDWriteTextFormat* f, f
 void LyricView::Sync(ID2D1DeviceContext* ctx, const std::shared_ptr<const sys::Lyrics>& d, float w, float sz) {
     (void)ctx;
     if (d == doc && std::fabs(w - width) < 0.5f && std::fabs(sz - size) < 0.1f) return;
-    bool same = doc && d && doc->key == d->key; // the word-timed version of the same song: stay where you are
-    if (d == doc) placed = false; // only the width or size changed: the new lines start where they belong
+    bool same = doc && d && doc->key == d->key; // another version of the same song: stay where you are
+    placed = false; // the new lines start where they belong, never gliding in from the top
     doc = d;
     width = w;
     size = sz;
     pad = size * kHazeSigma * 3.2f; // room for the blur to spread
     rows.clear();
+    seenLo = 0; // they counted the old lines
+    seenHi = -1;
     if (!same) {
-        placed = false;
         manual = 0;
         gap = 0;
         focus = 0;
@@ -94,8 +120,31 @@ void LyricView::Sync(ID2D1DeviceContext* ctx, const std::shared_ptr<const sys::L
         row.w = row.lead.w;
         row.lo = row.lead.lo;
         row.h = row.lead.h;
-        if (row.h > 0) rows.push_back(std::move(row));
+        if (row.h <= 0) continue;
+        if (second && !UnderText(row).empty()) row.h += size * (kUnderGap + kUnderSize * kUnderLine); // one line of it, until it's laid out and known
+        rows.push_back(std::move(row));
     }
+}
+
+void LyricView::Second(int which) {
+    if (which == second) return;
+    second = which;
+    width = 0; // the lines are laid out again, with room for it or without
+}
+
+void LyricView::LayUnder(Row& row) {
+    if (!second || row.under.lay || UnderText(row).empty()) return;
+    IDWriteTextFormat* f = gfx::LyricFmt(size * kUnderSize);
+    if (!f || !Lay(row.under, UnderText(row), f, size * kUnderSize * kUnderLine)) return;
+    row.under.y = row.lead.h + size * kUnderGap;
+    row.h = row.under.y + row.under.h;
+    row.w = (std::max)(row.w, row.under.w);
+    row.lo = (std::min)(row.lo, row.under.lo);
+}
+
+bool LyricView::Near(int i, int slack) const {
+    if (i >= focus - kBakeBack - slack && i <= focus + kBakeAhead + slack) return true;
+    return seenHi >= seenLo && i >= seenLo - kBakeSeen - slack && i <= seenHi + kBakeSeen + slack;
 }
 
 void LyricView::Style(const Look& l) {
@@ -106,9 +155,19 @@ void LyricView::Style(const Look& l) {
 
 void LyricView::Ink(ID2D1DeviceContext* ctx, const Row& row, D2D1_POINT_2F at, ID2D1Brush* brush) {
     if (row.lead.lay) ctx->DrawTextLayout(at, row.lead.lay.Get(), brush);
+    InkUnder(ctx, row, at, brush);
+}
+
+void LyricView::InkUnder(ID2D1DeviceContext* ctx, const Row& row, D2D1_POINT_2F at, ID2D1Brush* brush) {
+    if (!row.under.lay) return;
+    float was = brush->GetOpacity();
+    brush->SetOpacity(was * kUnderDim);
+    ctx->DrawTextLayout({at.x, at.y + row.under.y}, row.under.lay.Get(), brush);
+    brush->SetOpacity(was);
 }
 
 void LyricView::Bake(ID2D1DeviceContext* ctx, Row& row) { // the line in white, blurred once into a small texture
+    LayUnder(row); // first: the texture is cut to hold both
     float dx = 96, dy = 96;
     ctx->GetDpi(&dx, &dy);
     float dpi = dx * kHazeRes;
@@ -116,9 +175,8 @@ void LyricView::Bake(ID2D1DeviceContext* ctx, Row& row) { // the line in white, 
     if (!px.width || !px.height) return;
     D2D1_BITMAP_PROPERTIES1 bp = D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_TARGET, D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), dpi, dpi);
     ComPtr<ID2D1Bitmap1> src, out;
-    ComPtr<ID2D1Effect> blur;
     if (!ink || FAILED(ctx->CreateBitmap(px, nullptr, 0, bp, &src)) || FAILED(ctx->CreateBitmap(px, nullptr, 0, bp, &out)) ||
-        FAILED(ctx->CreateEffect(CLSID_D2D1GaussianBlur, &blur)))
+        (!blur && FAILED(ctx->CreateEffect(CLSID_D2D1GaussianBlur, &blur))))
         return;
     ComPtr<ID2D1Image> was;
     ctx->GetTarget(&was);
@@ -138,6 +196,7 @@ void LyricView::Bake(ID2D1DeviceContext* ctx, Row& row) { // the line in white, 
     ctx->Clear(D2D1::ColorF(0, 0, 0, 0));
     ctx->DrawImage(blur.Get());
     ok = SUCCEEDED(ctx->EndDraw()) && ok;
+    blur->SetInput(0, nullptr); // it outlives this line: don't let it hold the crisp copy
     ctx->SetTarget(was.Get());
     ctx->SetDpi(dx, dy);
     if (ok) row.haze = out;
@@ -151,28 +210,57 @@ void LyricView::Prepare(ID2D1DeviceContext* ctx) {
         ctx->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 1), &unsung);
     }
     const int n = (int)rows.size();
+    for (int i = 0; i < n; ++i) // the far ones go first, so the new ones can have their memory
+        if (!Near(i, kBakeSlack)) rows[i].haze.Reset(), rows[i].under.lay.Reset();
     int baked = 0;
-    for (int k = 0, start = (std::max)(0, focus - 3); k < n && baked < kBakesPerFrame; ++k) { // nearest the sung line first, the rest as time allows
-        Row& row = rows[(start + k) % n];
-        if (row.haze) continue;
-        Bake(ctx, row);
-        ++baked;
-    }
+    auto bake = [&](int from, int to) {
+        for (int i = (std::max)(0, from); i <= (std::min)(n - 1, to) && baked < kBakesPerFrame; ++i) {
+            if (rows[i].haze) continue;
+            Bake(ctx, rows[i]);
+            ++baked;
+        }
+    };
+    bake(focus, focus + kBakeAhead); // the sung line first, then what comes next, what just passed, and whatever else is on screen
+    bake(focus - kBakeBack, focus - 1);
+    if (seenHi >= seenLo) bake(seenLo - kBakeSeen, seenHi + kBakeSeen);
 }
 
 float LyricView::Sweep(const Row& row, double t) const { // characters of the lead sung so far
     const sys::LyricLine& l = *row.src;
     const float n = (float)l.text.size();
     if (!l.words.empty()) { // word timing: each word lights on its own beat
-        if (t < l.words[0].first) return 0;
-        size_t k = 0;
-        while (k + 1 < l.words.size() && l.words[k + 1].first <= t) ++k;
-        double ws = l.words[k].first, we = k + 1 < l.words.size() ? l.words[k + 1].first : l.end;
-        float cs = (float)l.words[k].second, ce = k + 1 < l.words.size() ? (float)l.words[k + 1].second : n;
-        double span = (std::max)(0.08, (std::min)(we - ws, 0.12 + (ce - cs) * 0.07));
-        return cs + (ce - cs) * anim::Clamp01((float)((t - ws) / span));
+        if (t < l.words[0].at) return 0;
+        size_t k = SungWord(l.words, t);
+        float cs = (float)l.words[k].offset, ce = k + 1 < l.words.size() ? (float)l.words[k + 1].offset : n;
+        return cs + (ce - cs) * anim::Clamp01((float)((t - l.words[k].at) / WordSpan(l, k)));
     }
     return n * anim::Clamp01((float)((t - l.start) / (std::max)(0.2, l.end - l.start))); // an even sweep over the line's time
+}
+
+float LyricView::Swell(const Row& row, double t) const { // from the song's time alone, so a pause or a seek shows it right
+    const sys::LyricLine& l = *row.src;
+    if (l.words.empty() || t < l.words[0].at) return 0;
+    float swell = 0;
+    size_t k = SungWord(l.words, t);
+    for (size_t back = 0; back <= (std::min)(k, kSwellBack); ++back) {
+        const sys::Word& w = l.words[k - back];
+        double span = WordSpan(l, k - back), since = t - w.at;
+        if (w.held <= kHeldLong || span <= kHeldLong) continue; // cut short by the next word: no time to swell
+        float in = anim::Clamp01((float)(since / span)), out = 1 - anim::Clamp01((float)((since - span) / kSwellOut));
+        swell = (std::max)(swell, in * in * (3 - 2 * in) * out);
+    }
+    return swell;
+}
+
+bool LyricView::Singing(double t) const {
+    auto next = std::upper_bound(rows.begin(), rows.end(), t, [](double v, const Row& r) { return v < r.src->start; });
+    if (next == rows.begin()) return false;
+    const Row& row = *(next - 1);
+    const sys::LyricLine& l = *row.src;
+    if (l.words.empty()) return t < l.end; // no word timing: the whole line sweeps evenly
+    if (t < l.words[0].at) return false;
+    size_t k = SungWord(l.words, t);
+    return t - l.words[k].at < WordSpan(l, k) || Swell(row, t) > 0; // or a held word's bloom is still settling
 }
 
 void LyricView::Haze(ID2D1DeviceContext* ctx, const Row& row, D2D1_POINT_2F at, float scale, Color col) { // the baked blur, tinted
@@ -242,6 +330,10 @@ void LyricView::Lit(ID2D1DeviceContext* ctx, Row& row, D2D1_POINT_2F at, float s
     ctx->GetTransform(&base);
     ctx->SetTransform(D2D1::Matrix3x2F::Scale(scale, scale, {at.x + width * style.align / 2, at.y + row.h / 2}) * *D2D1::Matrix3x2F::ReinterpretBaseType(&base));
     Sweeping(ctx, row.lead, at, Sweep(row, t), a, look.text, e);
+    if (row.under.lay) { // no sweep of its own: it brightens with the line
+        ink->SetColor(look.text.Alpha(a * (style.dim + (1 - style.dim) * row.lit)).D2D());
+        InkUnder(ctx, row, at, ink.Get());
+    }
     ctx->SetTransform(base);
 }
 
@@ -273,6 +365,8 @@ double LyricView::Draw(ID2D1DeviceContext* ctx, Canvas& c, Ui& ui, const D2D1_RE
     bool inter = next < n && ge - gs >= kInterlude && t >= gs + (a < 0 ? 0 : 0.3);
     int live = !inter && a >= 0 && t < (next < n ? ge : rows[a].src->end + 2.0) ? a : -1;
     focus = inter ? next : (std::max)(a, 0);
+    for (int i = 0; second && i < n; ++i) // before the lines are placed: a second line that wraps makes its row taller
+        if (Near(i, 0)) LayUnder(rows[i]);
 
     moving = anim::Approach(gap, inter ? size * 1.5f : 0, 9, dt, 0.05f);
     if (float wheel = ui.Wheel(r)) {
@@ -302,7 +396,7 @@ double LyricView::Draw(ID2D1DeviceContext* ctx, Canvas& c, Ui& ui, const D2D1_RE
         row.y.target = rest + tops[i] - focusY + manual;
         row.y.stiff = style.stiff - style.stiffStep * (std::min)(d, 8);
         row.y.damp = style.damp;
-        if (!placed) row.y.value = row.y.target;
+        if (!placed) row.y.value = row.y.target, row.lit = i == live ? 1.0f : 0; // laid out again mid-line: the sung one stays lit
         moving |= row.y.Step(dt);
         moving |= anim::Approach(row.lit, i == live ? 1.0f : 0, i == live ? 12.0f : 2.6f, dt, 0.002f);
         float soft = browsing || row.hover > 0.3f ? 0.0f : d == 0 ? 0.0f : d == 1 ? 0.45f : d == 2 ? 0.75f : 1.0f; // focus falls off with distance
@@ -312,11 +406,15 @@ double LyricView::Draw(ID2D1DeviceContext* ctx, Canvas& c, Ui& ui, const D2D1_RE
     placed = true;
 
     double seek = -1;
+    seenLo = n;
+    seenHi = -1;
     c.PushClip({r.left - size, r.top - pad, r.right + size, r.bottom + pad}); // room for the soft edges; the lines fade out before the bounds
     for (int i = 0; i < n; ++i) {
         Row& row = rows[i];
         float y0 = row.y.value;
         if (y0 + row.h < r.top || y0 > r.bottom) continue;
+        seenLo = (std::min)(seenLo, i);
+        seenHi = i;
         float top = anim::Clamp01((y0 - r.top) / (Height(r) * 0.20f)), bottom = anim::Clamp01((r.bottom - y0 - row.h) / (Height(r) * 0.24f));
         top = top * top * (3 - 2 * top);
         bottom = bottom * bottom * (3 - 2 * bottom);
@@ -331,7 +429,7 @@ double LyricView::Draw(ID2D1DeviceContext* ctx, Canvas& c, Ui& ui, const D2D1_RE
         float scale = 1 - style.shrink * (1 - row.lit);
         D2D1_POINT_2F at = {r.left, y0};
         if (i == live) {
-            Haze(ctx, row, at, scale, look.accentHi.Alpha(0.55f * al * row.lit)); // the blur in the song's color: a soft bloom behind the sung line
+            Haze(ctx, row, at, scale, look.accentHi.Alpha((kBloom + kBloomRise * Swell(row, t)) * al * row.lit)); // the blur in the song's color: a soft bloom behind the sung line, swelling with a held note
             Lit(ctx, row, at, scale, t, look, al);
             continue;
         }

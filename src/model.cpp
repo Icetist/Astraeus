@@ -1,9 +1,11 @@
 #include "model.h"
+#include "stageprefs.h"
 
 #include <iphlpapi.h>
 #include <icmpapi.h>
 #include "cues.h"
 #include "sys_toggles.h"
+#include "sys_toast.h"
 #include <winrt/base.h>
 #include "sys_clips.h"
 #include "faces.h"
@@ -16,6 +18,7 @@
 #include "version.h"
 #include <shellapi.h>
 #include <shlobj.h>
+#include <mmdeviceapi.h>
 
 #include <algorithm>
 #include <climits>
@@ -81,6 +84,63 @@ constexpr int kMaxDockReach = 400; // pixels: past this the value is junk, not a
 constexpr float kQuietFloor = 0.02f; // below this it's silence, not quiet music: nothing is blown up from it
 constexpr float kForget = 0.996f; // per read, a few seconds to let go of a loud moment
 constexpr float kFullHead = 0.85f; // the loudest peak lands just under full, so the gain slider still has room
+constexpr wchar_t kDelayVal[] = L"LyricDelay"; // "output id=milliseconds;" for each one that plays late
+constexpr size_t kDelaysKept = 16; // the latest set first
+constexpr int kLagFrames = 16; // moments of music held for a late output
+constexpr ULONGLONG kLagStaleMs = 300; // older than its delay by this: from before a pause, not music to show now
+
+struct OutDelay {
+    std::wstring id;
+    int ms = 0;
+};
+
+std::vector<OutDelay> ReadDelays() {
+    std::vector<OutDelay> out;
+    std::wstring all = sys::ReadText(kDelayVal);
+    for (size_t at = 0; at < all.size() && out.size() < kDelaysKept;) {
+        size_t end = (std::min)(all.find(L';', at), all.size()), eq = all.find(L'=', at);
+        if (eq != std::wstring::npos && eq > at && eq < end)
+            out.push_back({all.substr(at, eq - at), (std::clamp)(_wtoi(all.substr(eq + 1, end - eq - 1).c_str()), -Model::kOutDelayMax, Model::kOutDelayMax)});
+        at = end + 1;
+    }
+    return out;
+}
+
+std::wstring DefaultOut() { // the id of the output playing now, empty when there's none
+    ComPtr<IMMDeviceEnumerator> en;
+    ComPtr<IMMDevice> dev;
+    LPWSTR raw = nullptr;
+    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&en))) ||
+        FAILED(en->GetDefaultAudioEndpoint(eRender, eConsole, &dev)) || FAILED(dev->GetId(&raw)) || !raw)
+        return L"";
+    std::wstring id = raw;
+    CoTaskMemFree(raw);
+    return id;
+}
+
+template <int N> struct LagRing { // one reading, handed back as late as its output plays it
+    float held[kLagFrames][N] = {};
+    ULONGLONG at[kLagFrames] = {}; // when each was heard, 0 never
+    int head = 0; // the next to write
+
+    void Pass(float (&v)[N], int delayMs) {
+        ULONGLONG now = GetTickCount64(), delay = (ULONGLONG)delayMs, every = delay / (kLagFrames - 2) + 1; // spread so the ring always reaches back far enough
+        ULONGLONG last = at[(head + kLagFrames - 1) % kLagFrames];
+        if (!last || now - last >= every) { // asked several times a frame: kept once
+            std::copy(v, v + N, held[head]);
+            at[head] = now;
+            head = (head + 1) % kLagFrames;
+        }
+        std::fill(v, v + N, 0.0f);
+        for (int i = 1; i <= kLagFrames; ++i) { // the newest that's old enough to be heard by now
+            int k = (head + kLagFrames - i) % kLagFrames;
+            if (!at[k]) return;
+            if (now - at[k] < delay) continue;
+            if (now - at[k] <= delay + kLagStaleMs) std::copy(held[k], held[k] + N, v);
+            return;
+        }
+    }
+};
 constexpr wchar_t kHomeVal[] = L"HomeLayout"; // the home page's right side: id.size, in order
 constexpr wchar_t kPagesVal[] = L"PageOrder", kTilesVal[] = L"ToolTiles"; // saved by name: a new page or tile later never shifts the old ones
 std::vector<std::wstring> SplitLines(const std::wstring& s) {
@@ -140,13 +200,18 @@ int HaloNum(HKEY key, const wchar_t* name, int fallback, int lo, int hi) { // ou
 }
 }
 
+struct Model::Lag { // whole before the constructor and destructor, which let go of one
+    LagRing<sys::Spectrum::kBands> bands;
+    LagRing<2> levels;
+};
+
 Model::Model(const Config& c) : cfg(c), portable(sys::IsPortable()), look(sys::ReadNum(kLookVal, 0)) {
     const bool returning = sys::HasPrefs(); // before anything below is saved
     if (look < 0 || look >= kLooks) look = 0; // unknown value: back to dark
     glassBlur = (std::clamp)(sys::ReadNum(L"GlassBlur", 100), 0, 100);
     glassTint = (std::clamp)(sys::ReadNum(L"GlassTint", -1), -1, 0xFFFFFF);
     customBg = sys::ReadNum(L"CustomBg", customBg) & 0xFFFFFF;
-    lyricOffsetMs = 0; // per song now, remembered with its lyrics
+    lagKept = !sys::ReadText(kDelayVal).empty();
     edge = (std::clamp)(sys::ReadNum(L"Edge", 0), 0, 2);
     screens = (std::clamp)(sys::ReadNum(L"Screens", 0), 0, 1);
     screen = sys::ReadText(L"Screen");
@@ -189,6 +254,7 @@ Model::Model(const Config& c) : cfg(c), portable(sys::IsPortable()), look(sys::R
     stageEditBtn = flag(L"StageEditButton", 1);
     tourNext = flag(L"TourNext", 1);
     stageThump = flag(L"StageThump", 1);
+    stageAwake = flag(L"StageAwake", 1);
     stageVinyl = flag(L"StageVinyl", 0);
     stageVinylCtl = flag(L"StageVinylCtl", 0);
     stageVinylSpeed = (std::clamp)(sys::ReadNum(L"StageVinylSpeed", kVinylSpeedDef), kVinylSpeedMin, kVinylSpeedMax);
@@ -224,13 +290,21 @@ Model::Model(const Config& c) : cfg(c), portable(sys::IsPortable()), look(sys::R
     clipKeyPause = sys::ReadNum(L"ClipKeyPause", 0) & 0x7FF;
     clipKeyLong = sys::ReadNum(L"ClipKeyLong", 0) & 0x7FF;
     awayKey = sys::ReadNum(L"PillAwayKey", awayKey) & 0x7FF;
+    joinKey = sys::ReadNum(L"JoinKey", 0) & 0x7FF;
+    clipMark = flag(L"ClipMark", 1);
     clipAfter = sys::ReadNum(L"ClipAfter", 0);
     if (std::find(std::begin(kClipAfters), std::end(kClipAfters), clipAfter) == std::end(kClipAfters)) clipAfter = 0;
+    clipShareMb = sys::ReadNum(L"ClipShareMb", clipShareMb);
+    if (std::find(std::begin(sys::clips::kShareMb), std::end(sys::clips::kShareMb), clipShareMb) == std::end(sys::clips::kShareMb)) clipShareMb = sys::clips::kShareMb[0];
+    clipStudioPlay = flag(L"ClipStudioPlay", 0); // off until asked: it acts by itself
     clipFps = sys::ReadNum(L"ClipFps", 60);
     if (std::find(std::begin(kClipFpss), std::end(kClipFpss), clipFps) == std::end(kClipFpss)) clipFps = 60;
     clipHeight = sys::ReadNum(L"ClipHeight", 0);
     if (std::find(std::begin(kClipHeights), std::end(kClipHeights), clipHeight) == std::end(kClipHeights)) clipHeight = 0;
     clipMic = flag(L"ClipMic", 0);
+    clipMicId = sys::ReadText(L"ClipMicId"), clipMicName = sys::ReadText(L"ClipMicName");
+    if (clipMicName.empty()) clipMicId.clear(); // a pick without its name can't be shown: voice chat's again
+    clipFull = flag(L"ClipFull", 0);
     clipVoice = flag(L"ClipVoice", 0);
     clipPhrase = PhraseFrom(sys::ReadText(L"ClipPhrase")); // an older free phrase keeps its first two words, after astra
     capOn = flag(L"CapOn", 0);
@@ -303,11 +377,12 @@ Model::Model(const Config& c) : cfg(c), portable(sys::IsPortable()), look(sys::R
             size_t end = saved.find(L',', at);
             if (end == std::wstring::npos) end = saved.size();
             int v = _wtoi(saved.substr(at, end - at).c_str());
-            if (((v > kWNone && v < kWidgets) || (v >= kDClock && v <= kDBtBattery)) && std::find(out.begin(), out.end(), v) == out.end()) out.push_back(v);
+            if (((v > kWNone && v < kWidgets) || (v >= kDClock && v <= kDNext)) && std::find(out.begin(), out.end(), v) == out.end()) out.push_back(v);
             at = end + 1;
         }
     };
     items(L"DeskItems", deskItems);
+    deskNextHide = flag(L"DeskNextHide", 0);
     deskSplit = flag(L"DeskSplit", 0);
     if (sys::ReadText(L"DeskItemsApps").empty()) deskItemsApps = deskItems; // never split yet: it starts as the desktop's
     else items(L"DeskItemsApps", deskItemsApps);
@@ -383,6 +458,7 @@ void Model::CommitShelfNote() {
 
 Model::~Model() {
     SaveAlarmSeen();
+    if (joinWnd) DestroyWindow(joinWnd); // the shortcut goes with it
     {
         std::lock_guard<std::mutex> guard(lock);
         quit = true; // set under lock so worker sees it
@@ -394,12 +470,14 @@ Model::~Model() {
 
 void Model::Start(HWND hwnd) {
     notify = hwnd;
+    clip.Open(hwnd, WM_APP_CLIP);
     games.Start(hwnd, WM_APP_GAMES);
     share.Notify(hwnd, WM_APP_SHARE);
     PollShared(); // halobar may already be handing its pills over, and its theme may be ours
     media.Start(hwnd, WM_APP_MEDIA);
     radios.Start(hwnd, WM_APP_RADIOS);
     cals.Sync(hwnd, WM_APP_CAL, 0); // the month's dots are ready by the time the calendar first opens
+    HoldJoinKey();
     shelf.Start(hwnd, WM_APP_SHELF); // a kept shelf comes back
     SyncLive();
     if (accentMode == kAccentWindows) winAccent.Watch(hwnd, WM_APP_ACCENT);
@@ -420,6 +498,7 @@ void Model::Start(HWND hwnd) {
             a = e + 1;
         }
     }
+    RegDeleteKeyValueW(HKEY_CURRENT_USER, kOurKey, L"Wg.sky.place"); // older versions kept the forecast's place here as well
     SyncFaces();
     Sample(0); // seed cpu/net baselines, pushes nothing
     worker = std::thread([this] { Worker(); });
@@ -549,9 +628,13 @@ void Model::Tick() {
         timerOn = false;
         timerDone = true; // ui consumes via TimerDone()
     }
+    if (lagKept && hasTrack && track.playing) SyncOut(); // an output plays late: the pill's and the dashboard's words keep to whichever is on
     DeskTick(1, false); // apps come and go; groups keep their levels
     SyncExtras();
-    if (int ev = games.Tick(clipOn != 0); ev != GameLog::kNone) { // games are only watched for while they're recorded: off, it costs nothing
+    SyncCals();
+    SyncPlan();
+    if (panelLive || studioOpen) Prefetch(); // a panel left open keeps its weather current; a no-op while the forecast is fresh
+    if (int ev = games.Tick(GamesOn(), gamePill != 0); ev != GameLog::kNone) { // games are only watched for while they're recorded: off, it costs nothing
         OnGame(ev);
         PostMessageW(notify, WM_APP_GAME, (WPARAM)ev, 0); // the drawer drops its pill
     }
@@ -635,6 +718,7 @@ void Model::OnBright(WPARAM value) {
 
 void Model::OnWx() {
     wx = weather.Get();
+    sys::LatestWx() = wx; // the widgets' tiles read it from there
 }
 
 void Model::OpenBt() {
@@ -741,6 +825,14 @@ void Model::ToggleMute() {
     spk.SetMuted(muted);
 }
 
+bool Model::StepVol(float by) {
+    spk.Refresh(); // the output may have changed since it was last read
+    if (!spk.Ready()) return false;
+    ReadAudio();
+    SetVol((std::clamp)(vol + by, 0.0f, 1.0f));
+    return true;
+}
+
 void Model::SetMic(float v) {
     micVol = v;
     mic.SetLevel(v);
@@ -767,7 +859,7 @@ void Model::SetAwake(bool on) {
 void Model::SetPref(int& slot, const wchar_t* key, int value) {
     slot = value;
     sys::SaveNum(ThemeKey(key).c_str(), value);
-    if (&field == &pillLeft || &field == &pillRight || &field == &deskPill || &field == &pillDesk || &field == &deskApps) SyncFaces(); // a pill may show the market now: it's fetched, or let go
+    if (&slot == &pillLeft || &slot == &pillRight || &slot == &deskPill || &slot == &pillDesk || &slot == &deskApps) SyncFaces(); // a pill may show the market now: it's fetched, or let go
 }
 
 std::wstring Model::ThemeKey(const wchar_t* key) const {
@@ -809,6 +901,7 @@ void Model::SetPages(const std::vector<int>& order) {
     if (order.empty()) return; // one page always stays
     pages = order;
     sys::SaveText(kPagesVal, JoinList(pages, kPageKeys));
+    if (!HasPage(defaultPage)) SetPref(defaultPage, L"DefaultPage", HasPage(kPgHome) ? (int)kPgHome : pages.front()); // the page it opened on is gone: added back later, it's a page like any other
 }
 
 std::vector<int> Model::DefaultPages() { return {kPgHome, kPgMedia, kPgSystem, kPgNetwork, kPgShelf, kPgTools}; } // every page, the shelf above the tools
@@ -1290,7 +1383,156 @@ void Model::CommitName() {
     nameFor = -1;
 }
 
-void Model::CloseCal() { calOpen = false; }
+void Model::CloseCal() {
+    calOpen = false;
+    if (joinPicking) PickJoinKey(false); // a key half picked is dropped with the sheet
+}
+
+namespace {
+
+constexpr int64_t kDaySec = 86400;
+
+int64_t ToMidnight() { // seconds left of today
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    return kDaySec - (st.wHour * 3600 + st.wMinute * 60 + st.wSecond);
+}
+
+LRESULT CALLBACK JoinProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg != WM_HOTKEY) return DefWindowProcW(h, msg, wp, lp);
+    if (auto* m = reinterpret_cast<Model*>(GetWindowLongPtrW(h, GWLP_USERDATA))) m->JoinCall();
+    return 0;
+}
+
+}
+
+std::vector<sys::cal::Event> Model::TodayNext(size_t most) const {
+    int64_t now = std::time(nullptr);
+    std::vector<sys::cal::Event> out;
+    for (sys::cal::Event& e : cals.Upcoming(now - kDaySec, now + ToMidnight())) {
+        if (out.size() >= most) break;
+        if (sys::cal::EndOf(e) > now) out.push_back(std::move(e));
+    }
+    return out;
+}
+
+std::wstring Model::CalSig() const {
+    constexpr size_t kShown = 2;
+    int64_t now = std::time(nullptr);
+    std::wstring s = std::to_wstring(sys::cal::Epoch());
+    for (const sys::cal::Event& e : TodayNext(kShown)) s += L"|" + std::to_wstring(e.start) + e.title + (e.start <= now ? L"!" : e.start - sys::cal::kJoinLead <= now ? L"+" : L""); // begun, or ready to join
+    for (const Todo& t : todos)
+        if (t.due && !t.done) s += L"," + std::to_wstring(t.due);
+    return s;
+}
+
+bool Model::OnLong(int kind) const {
+    auto on = [&](const std::vector<int>& v) { return std::find(v.begin(), v.end(), kind) != v.end(); };
+    return AnyLong() && (on(deskItems) || (deskSplit && on(deskItemsApps)));
+}
+
+static bool PlanFace(const std::vector<int>& on) { // a calendar widget is on the board
+    static const int kNext = faces::Find("cal.next"), kList = faces::Find("cal.agenda");
+    return std::any_of(on.begin(), on.end(), [](int k) { return k == kNext || k == kList; });
+}
+
+void Model::SyncCals() {
+    constexpr ULONGLONG kCalLookMs = 2 * 60000; // a fetch that failed, say before the wi-fi was up, is tried again this soon
+    constexpr int kCalAgeSec = 15 * 60; // one that worked lasts this long. reminders check more often on their own: then there's nothing left to fetch here
+    ULONGLONG tick = GetTickCount64();
+    if (tick - calSynced < kCalLookMs || !cals.Linked()) return;
+    bool wanted = OnLong(kDNext) || (joinKey & 0xFF) || ((panelLive || studioOpen) && PlanFace(faceOn)) || (boardsUp && BoardHas(kBdCalendar));
+    if (!wanted) return;
+    calSynced = tick;
+    cals.Sync(notify, WM_APP_CAL, kCalAgeSec);
+}
+
+void Model::SyncPlan(bool now) {
+    if (!(panelLive || studioOpen) || !PlanFace(faceOn)) return; // nothing shows it
+    int64_t at = std::time(nullptr);
+    uint64_t epoch = sys::cal::Epoch();
+    int today = TodoToday();
+    std::wstring due;
+    for (const Todo& t : todos)
+        if (t.due == today) due += (t.done ? L"1" : L"0") + t.text + L"\n";
+    size_t sig = std::hash<std::wstring>{}(due);
+    if (!now && at >= planAt && at < planTurns && epoch == planEpoch && sig == planTodos) return;
+    faces::Plan p;
+    sys::cal::Next next = cals.NextUp(at);
+    int64_t midnight = at + ToMidnight();
+    p.turns = (std::min)(next.turns, midnight);
+    const Todo* first = nullptr; // the first thing still to do today
+    for (const Todo& t : todos) {
+        if (t.due != today) continue;
+        if (!t.done && !first) first = &t;
+        p.rows.push_back({L"", t.text, t.done, false, true});
+    }
+    for (const sys::cal::Event& e : cals.Day(today / 10000, today / 100 % 100, today % 100)) {
+        int64_t end = sys::cal::EndOf(e);
+        bool over = !e.allDay && end <= at;
+        if (!e.allDay && !over) p.turns = (std::min)(p.turns, (long long)end);
+        p.rows.push_back({e.allDay ? L"All day" : sys::cal::TimeText(e.start), e.title.empty() ? L"(No title)" : e.title, over, !e.link.empty(), false});
+    }
+    if (next.any && (next.ev.start < midnight || !first)) { // tomorrow's waits for what's due today
+        p.title = next.ev.title.empty() ? L"(No title)" : next.ev.title;
+        p.when = sys::cal::Countdown(next, at);
+        p.span = sys::cal::TimeText(next.ev.start) + L" \u2013 " + sys::cal::TimeText(sys::cal::EndOf(next.ev));
+        if (next.CanJoin()) p.link = next.ev.link;
+    } else if (first) {
+        p.title = first->text;
+        p.when = L"Due today";
+    }
+    p.linked = next.any || !p.rows.empty() || cals.Linked();
+    planAt = at, planTurns = p.turns, planEpoch = epoch, planTodos = sig;
+    faces::SetPlan(std::move(p));
+}
+
+void Model::HoldJoinKey() {
+    constexpr int kJoinId = 1;
+    joinKeyClash = false;
+    if (joinWnd) UnregisterHotKey(joinWnd, kJoinId);
+    if (joinPicking || !notify) return;
+    if (!(joinKey & 0xFF)) {
+        if (joinWnd) DestroyWindow(joinWnd), joinWnd = nullptr;
+        return;
+    }
+    if (!joinWnd) { // a window of its own, never seen: nothing else has to know the key
+        constexpr wchar_t kClass[] = L"AstraeusJoinKey";
+        WNDCLASSEXW wc = {sizeof(wc)};
+        wc.lpfnWndProc = JoinProc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.lpszClassName = kClass;
+        RegisterClassExW(&wc); // there already from the last time: that's fine
+        joinWnd = CreateWindowExW(0, kClass, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, wc.hInstance, nullptr);
+        if (!joinWnd) return;
+        SetWindowLongPtrW(joinWnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
+    }
+    UINT mods = MOD_NOREPEAT | (joinKey & 0x100 ? MOD_CONTROL : 0) | (joinKey & 0x200 ? MOD_ALT : 0) | (joinKey & 0x400 ? MOD_SHIFT : 0);
+    joinKeyClash = !RegisterHotKey(joinWnd, kJoinId, mods, joinKey & 0xFF); // taken: the list says so
+}
+
+void Model::PickJoinKey(bool on) {
+    joinPicking = on;
+    HoldJoinKey();
+}
+
+void Model::SetJoinKey(int combo) {
+    SetPref(joinKey, L"JoinKey", combo & 0x7FF);
+    PickJoinKey(false);
+}
+
+void Model::JoinCall() {
+    int64_t now = std::time(nullptr);
+    sys::cal::Event call;
+    if (cals.Call(now, call)) return sys::OpenUri(call.link.c_str());
+    std::wstring next = L"Nothing to join in the next day"; // never its title: anyone may be looking
+    for (const sys::cal::Event& e : cals.Upcoming(now, now + kDaySec))
+        if (!e.link.empty()) {
+            next = L"The next one starts at " + sys::cal::TimeText(e.start);
+            break;
+        }
+    if (!toast::Show(L"No call now", next)) MessageBeep(MB_OK);
+}
 
 void Model::StartCalWait(bool google) {
     if (!calWaiting) AddClipboardFormatListener(notify); // the link the user copies next, from any app, is the one
@@ -1343,8 +1585,17 @@ void Model::SetNotifyPills(bool on) {
 
 void Model::SetArtBack(bool on) { SetPref(artBack, kArtBackVal, on ? 1 : 0); } // halobar picks it up on its next look
 
+void Model::NotAGame(const std::wstring& id) {
+    const bool live = games.Playing() && games.Now().id == id, kept = clip.LastId() == id;
+    games.NotAGame(id);
+    if (live) clip.Off(); // nothing of it stays: a moment of it must not be saved by the next key press
+    if (kept) clip.ForgetLast();
+    ClipSync();
+}
+
 void Model::OnGame(int event) {
     if (event == GameLog::kStarted) sys::cues::Warm(cueStyle, cueVol); // the clip and game sounds ready before they're wanted
+    else if (event == GameLog::kEnded) sys::cues::Cool();
     if (event == GameLog::kStarted && gameQuiet && !quiet) SetQuiet(true), quietByGame = true; // left on if it was on already: it's theirs, not the game's
 }
 
@@ -1363,36 +1614,26 @@ std::wstring Model::ClipSpan(int secs) {
 }
 
 void Model::ClipSync() {
-    static uint64_t tried = 0; // the settings a failed start was tried with: not tried again every second
-    static HWND followed = nullptr;
-    uint64_t sig = (uint64_t)clipOn | (uint64_t)clipSecs << 1 | (uint64_t)clipQuality << 12 | (uint64_t)clipAudio << 14 | (uint64_t)clipCursor << 16 | (uint64_t)clipFps << 17 |
-                   (uint64_t)clipMic << 25 | (uint64_t)clipHeight << 26 | (uint64_t)((clipKeyLong & 0xFF) != 0) << 40; // every setting the recorder starts with, none overlapping
-    bool want = clipOn && games.Playing() && games.Window() && !clipsOff.count(games.Now().id);
-    if (!want) {
-        if (clip) ClipKeys(false), clip.reset();
-        clipWhy.clear(), tried = 0, followed = nullptr;
+    static std::wstring keysFor; // the game the keys were last taken for: a taken one is told about once, as it starts
+    if (!GamesOn() || clipsOff.count(clip.LastId())) clip.ForgetLast();
+    if (GamesOn() && games.Playing() && games.Window() && !clipsOff.count(games.Now().id)) {
+        const GameLog::Session& game = games.Now();
+        sys::clip::Options o;
+        o.keepSecs = ClipKeep() + clipAfter + (clipVoice ? kPhraseRoomSecs : 0), o.quality = clipQuality, o.audio = clipAudio, o.cursor = clipCursor != 0, o.fps = clipFps, o.height = clipHeight, o.mic = clipMic != 0;
+        o.steady = clipFull != 0;
+        o.micId = clipMicId;
+        clip.Sync({games.Window(), game.id, game.name, game.secs}, o);
+        if (keysFor == game.id) return;
+        keysFor = game.id;
+        clipRoot = sys::clips::Root();
+        ClipKeys(true); // before there's a recorder: a press is answered with the reason then
+        if (clipKeyClash) PostMessageW(notify, WM_APP_CLIP, kClipKeyTaken, 0); // after the game's own pill: in the game a dead key says nothing
         return;
     }
-    static uint64_t running = 0; // the settings the recorder runs with
-    static std::wstring recording; // and the game it records: its sound is that game's process
-    if (clip && running != sig) ClipKeys(false), clip.reset(); // a setting changed: it starts again with it
-    if (clip && recording != games.Now().id) ClipKeys(false), clip.reset(), tried = 0; // another game took over: its own picture and sound from here
-    if (clip) {
-        if (games.Window() != followed) followed = games.Window(), clip->Follow(followed); // the starter gave way to the game's own window
-        return;
-    }
-    if (tried == sig) return;
-    tried = running = sig;
-    HWND w = games.Window();
-    DWORD pid = 0;
-    GetWindowThreadProcessId(w, &pid);
-    sys::clip::Options o;
-    o.keepSecs = ClipKeep(), o.quality = clipQuality, o.audio = clipAudio, o.cursor = clipCursor != 0, o.fps = clipFps, o.height = clipHeight, o.mic = clipMic != 0;
-    clipWhy.clear();
-    clip = sys::clip::Recorder::Start(w, pid, o, clipWhy);
-    followed = w;
-    recording = games.Now().id;
-    if (clip) ClipKeys(true);
+    if (GamesOn() && !games.Playing()) clip.Ended(); // by itself, nobody switched it off
+    else clip.Off();
+    keysFor.clear();
+    if (const bool keys = clip.Last() != nullptr; keys != clipKeysOn) ClipKeys(keys);
 }
 
 void Model::PhraseSync() { // the microphone is listened to only while a game records and the phrase is on: otherwise it's let go
@@ -1402,22 +1643,29 @@ void Model::PhraseSync() { // the microphone is listened to only while a game re
         return;
     }
     if (!phrase) phrase = std::make_unique<sys::phrase::Listener>();
-    phrase->Start(clipPhrase, notify, WM_APP_PHRASE); // the same phrase already heard: nothing
+    phrase->Start(clipPhrase, notify, WM_APP_PHRASE); // the same phrase already listened for: nothing, unless it failed a while ago
 }
 
 void Model::ClipKeys(bool on) {
-    UnregisterHotKey(notify, kClipHotId);
-    UnregisterHotKey(notify, kClipPauseId);
-    clipKeyClash = false;
+    for (int id : kClipKeyIds) UnregisterHotKey(notify, id); // all let go first: one left held would clash with itself
+    clipKeyClash = 0, clipKeysOn = on;
     if (!on) return;
-    auto hold = [&](int id, int combo) {
-        if (!(combo & 0xFF)) return;
+    const int combos[] = {clipKey, clipKeyPause, clipKeyLong};
+    for (size_t i = 0; i < std::size(combos); ++i) {
+        int combo = combos[i];
+        if (!(combo & 0xFF)) continue;
         UINT mods = MOD_NOREPEAT | (combo & 0x100 ? MOD_CONTROL : 0) | (combo & 0x200 ? MOD_ALT : 0) | (combo & 0x400 ? MOD_SHIFT : 0);
-        if (!RegisterHotKey(notify, id, mods, combo & 0xFF)) clipKeyClash = true; // another app holds it: the page says so
-    };
-    hold(kClipHotId, clipKey);
-    hold(kClipPauseId, clipKeyPause);
-    hold(kClipLongId, clipKeyLong);
+        if (!RegisterHotKey(notify, kClipKeyIds[i], mods, combo & 0xFF)) clipKeyClash |= 1 << i; // taken: the page says which
+    }
+}
+
+std::wstring Model::ClipKeysTaken() const {
+    const int combos[] = {clipKey, clipKeyPause, clipKeyLong};
+    const wchar_t* const uses[] = {L" (save)", L" (pause)", L" (long clip)"};
+    std::wstring out;
+    for (size_t i = 0; i < std::size(combos); ++i)
+        if (clipKeyClash & (1 << i)) out += (out.empty() ? L"" : L", ") + StagePrefs::Name((UINT)combos[i]) + uses[i];
+    return out;
 }
 
 void Model::ClipOff(const std::wstring& id, bool off) {
@@ -1431,20 +1679,47 @@ void Model::ClipOff(const std::wstring& id, bool off) {
 
 std::wstring Model::ClipFolder() const { return sys::clips::Root(); }
 
-void Model::ClipSave(bool longer) {
-    if (!clip) return;
-    std::wstring name = sys::clips::SafeName(games.Now().name); // a title can hold what a file name can't
-    std::wstring dir = sys::clips::FolderOf(name); // each game's clips in a folder of its own
-    if (dir.empty()) return;
-    SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
-    time_t t = time(nullptr);
+void Model::ClipNothing(std::wstring why) {
+    auto* text = new std::wstring(why.empty() ? clip.WhyNothing() : std::move(why));
+    if (!PostMessageW(notify, WM_APP_CLIP, kClipNothing, reinterpret_cast<LPARAM>(text))) delete text;
+}
+
+void Model::ClipSave(bool longer, int leadMs) { // in a game: the disk isn't asked for anything here, the save's own thread does that
+    constexpr int kLeastEarlier = 2; // seconds: less of the recording before this one isn't worth a file
+    constexpr ULONGLONG kSameMs = 1500; // the same length asked for twice this close together is one clip
+    static ULONGLONG lastAt = 0;
+    static int lastSecs = 0;
+    const int secs = longer ? ClipKeep() : clipSecs, lead = (leadMs + 999) / 1000; // whole seconds, rounded up: the moment came before the words
+    const ULONGLONG t = GetTickCount64();
+    if (!lead && secs == lastSecs && t - lastAt < kSameMs) return;
+    const int again = sys::clip::Again(); // those that couldn't be written a moment ago: there may be room by now, whatever comes of this one
+    clipsSaving += again;
+    const bool before = clip.FromLast(); // a game started again has nothing to show yet, the moment was before that
+    sys::clip::Recorder* const from = before ? clip.Last() : clip.Get();
+    if (!from) return again ? void() : ClipNothing();
+    const bool lost = !before && from->Health() == sys::clip::State::Lost;
+    const int after = before || lost ? 0 : clipAfter; // nothing more comes of a game that ended, or of a recorder that died
+    const double have = from->Paused() ? 0 : from->Length(secs + lead); // after a start, a pause or a change of size there's less than asked for: the pill says what it really is
+    const bool none = have <= 0 && (!after || from->Paused());
+    if (none && again) return; // the older ones are the answer
+    if (have <= 0 && lost) return ClipNothing(L"Recording stopped by itself and is being started again");
+    if (none || (!before && clip.Blind(secs + lead))) return ClipNothing();
+    if (clipRoot.empty()) clipRoot = sys::clips::Root();
+    if (clipRoot.empty()) return ClipNothing(L"Windows has no Videos folder to keep it in");
+    lastAt = t, lastSecs = secs;
+    const std::wstring name = sys::clips::SafeName(before ? clip.LastName() : games.Now().name); // a title can hold what a file name can't
+    time_t now = time(nullptr);
     tm local{};
-    localtime_s(&local, &t);
+    localtime_s(&local, &now);
     wchar_t stamp[32];
     wcsftime(stamp, 32, L" %Y-%m-%d %H-%M-%S", &local);
-    int secs = longer ? ClipKeep() : clipSecs;
-    clip->Save(secs, clipAfter, dir + L"\\" + name + stamp + L".mp4", notify, WM_APP_CLIP);
-    PostMessageW(notify, WM_APP_CLIP, 2, (LPARAM)(secs + clipAfter)); // the sound and the pill now, as the key is pressed; writing the file takes a moment more
+    const std::wstring file = clipRoot + L"\\" + name + L"\\" + name + stamp; // each game's clips in a folder of its own. two in one second: the later gets a number
+    const int said = have > 0 ? (std::clamp)((int)std::lround(have), 1, secs + lead) : 0;
+    ++clipsSaving; // ClipDone answers every one, written or not
+    PostMessageW(notify, WM_APP_CLIP, kClipSaving, MAKELPARAM(said + after, after)); // before the save: its own message comes after this one
+    from->Save(secs + lead, after, file + L".mp4", notify, WM_APP_CLIP);
+    if (const int rest = secs + lead - (int)have; !before && rest >= kLeastEarlier) // the recorder died not long ago: what the one before it kept of this stretch is a file beside
+        if (sys::clip::Recorder* old = clip.TakeEarlier(); old && old->Length(rest) > 0) ++clipsSaving, old->Save(rest, 0, file + L" earlier.mp4", notify, WM_APP_CLIP);
 }
 
 void Model::SetQuiet(bool on) {
@@ -1480,12 +1755,16 @@ bool Model::PollShared() {
     Halo was = halo, now;
     bool pills = haloRuns; // running without saved settings: its default is pills on
     bool keeps = false; // and handed over to us
+    int live = 0; // the live pills it shows itself
     int dock = -1; // its dock's edge, only while it runs
     int reach = 0; // its bottom dock's height off the screen's edge
     HKEY key = nullptr;
     if ((haloRuns || theme) && RegOpenKeyExW(HKEY_CURRENT_USER, kHaloKey, 0, KEY_QUERY_VALUE, &key) == ERROR_SUCCESS) {
         pills = haloRuns && HaloNum(key, L"Pills", 1, 0, 1) != 0;
         keeps = pills && HaloNum(key, L"PillsOwn", 0, 0, 1) != 0; // it shows them itself: one pill, not one in each app
+        if (keeps) // only the ones switched on there: off in halobar, it's still ours to say
+            live = (HaloNum(key, L"MeetPill", 1, 0, 1) ? kLiveMeet : 0) | (HaloNum(key, L"InUsePill", 1, 0, 1) ? kLiveInUse : 0) | (HaloNum(key, L"DownloadPill", 0, 0, 1) ? kLiveDownload : 0) |
+                   (HaloNum(key, L"PowerPills", 1, 0, 1) ? kLivePower : 0);
         static constexpr int kHaloToOurs[] = {-1, 1, 2, 0}; // halobar counts bottom, left, right, top; we have no bottom
         int haloSide = HaloNum(key, L"Edge", 0, 0, 3);
         dock = haloRuns ? kHaloToOurs[haloSide] : -1;
@@ -1510,6 +1789,7 @@ bool Model::PollShared() {
     }
     haloPills = pills;
     haloKeeps = keeps;
+    haloLive = live;
     haloEdge = dock; // the drawer re-docks off it once the panel is closed, and back when it leaves
     haloReach = reach; // the sidebar fits above its dock
     if (theme) halo = now; // not installed: its defaults, which follow us, so dark
@@ -1674,6 +1954,7 @@ void Model::CloseFace() {
 
 void Model::SyncFaces() {
     if (!notify) return;
+    SyncPlan(true);
     feeds::Start(notify, WM_APP_FEEDS, L"Astraeus");
     std::vector<std::string> ids = faces::Feeds(faceOn);
     if (!panelLive && !studioOpen) ids.erase(std::remove_if(ids.begin(), ids.end(), [](const std::string& id) { return id != "screen"; }), ids.end()); // nothing's in sight: only screen time needs to keep noting
@@ -1685,7 +1966,6 @@ void Model::SyncFaces() {
         for (const std::string& l : sports::Followed())
             if (std::string id = sports::FeedId(l); std::find(ids.begin(), ids.end(), id) == ids.end()) ids.push_back(id);
     feeds::Want(ids);
-    if (!wx.place.empty() && feeds::Setting("sky.place") != wx.place) feeds::SetSetting("sky.place", wx.place);
 }
 
 void Model::SetOutTo(const std::wstring& id) {
@@ -1748,10 +2028,56 @@ double Model::TimerFrac() const {
     return 1.0 - TimerLeft() * 1000.0 / (double)timerTotal; // elapsed fraction for ring
 }
 
+void Model::SetSongOffset(int ms) {
+    songOffsetMs = (std::clamp)(ms, -kSongOffsetMax, kSongOffsetMax);
+    lyricOffsetMs = songOffsetMs + outDelayMs;
+}
+
+void Model::SyncOut() {
+    std::wstring now = DefaultOut();
+    if (now == lagOut) return;
+    lagOut = now;
+    ++outTurn;
+    outKind = kOutUnknown;
+    outDelayMs = 0;
+    for (const OutDelay& d : ReadDelays())
+        if (d.id == now) outDelayMs = d.ms;
+    lyricOffsetMs = songOffsetMs + outDelayMs;
+    lag.reset(); // it held the last output's music
+    spk.Refresh();
+    meter.Refresh();
+    ReadAudio();
+}
+
+void Model::SetOutDelay(int ms) {
+    if (lagOut.empty()) return;
+    outDelayMs = (std::clamp)(ms, -kOutDelayMax, kOutDelayMax);
+    lyricOffsetMs = songOffsetMs + outDelayMs;
+    if (outDelayMs <= 0) lag.reset();
+    std::wstring all = outDelayMs ? lagOut + L"=" + std::to_wstring(outDelayMs) + L";" : L"";
+    size_t n = 1;
+    for (const OutDelay& d : ReadDelays())
+        if (d.id != lagOut && n < kDelaysKept) all += d.id + L"=" + std::to_wstring(d.ms) + L";", ++n;
+    sys::SaveText(kDelayVal, all);
+    lagKept = !all.empty();
+}
+
+int Model::OutWireless() {
+    if (outKind != kOutUnknown) return outKind;
+    outKind = kOutWired;
+    for (const sys::ShareOut& o : share.List()) // asks every output's driver: a moment's work, so once
+        if (o.main && o.bt) outKind = o.phones ? kOutPhones : kOutSpeaker;
+    return outKind;
+}
+
 void Model::Bands(float (&out)[sys::Spectrum::kBands]) {
     spectrumAsked = GetTickCount64();
     if (!spectrum) spectrum = std::make_unique<sys::Spectrum>();
     spectrum->Read(out);
+    if (outDelayMs > 0) { // heard later than it's captured: seen then too
+        if (!lag) lag = std::make_unique<Lag>();
+        lag->bands.Pass(out, outDelayMs);
+    }
     if (!vizFull) return;
     static float peak = kQuietFloor; // the bands' recent loudest, slowly forgotten: quiet playback fills the range as loud does
     float m = 0;
@@ -1762,6 +2088,12 @@ void Model::Bands(float (&out)[sys::Spectrum::kBands]) {
 
 bool Model::Levels(float& left, float& right) {
     bool ok = meter.Read(left, right);
+    if (outDelayMs > 0) {
+        if (!lag) lag = std::make_unique<Lag>();
+        float both[2] = {left, right};
+        lag->levels.Pass(both, outDelayMs);
+        left = both[0], right = both[1];
+    }
     if (vizFull) { // windows turned down, or the app is: the levels are measured against their own recent loudest instead
         static float peak = kQuietFloor;
         peak = (std::max)({left, right, peak * kForget, kQuietFloor});
@@ -1838,7 +2170,7 @@ static const sys::LyricLine* SungLine(const Model& m, std::shared_ptr<const sys:
     hold = m.lyrics.Get(sys::LyricSrc::Key(tr.title, tr.artist));
     if (!hold || hold->lines.empty()) return nullptr;
     const std::vector<sys::LyricLine>& ls = hold->lines;
-    double t = tr.Elapsed() / 1e7 - hold->offsetMs / 1000.0; // the song's own nudge, as fullscreen has it
+    double t = tr.Elapsed() / 1e7 - (hold->offsetMs + m.outDelayMs) / 1000.0; // the song's own nudge and the output's, as fullscreen has them
     auto next = std::upper_bound(ls.begin(), ls.end(), t, [](double v, const sys::LyricLine& l) { return v < l.start; });
     if (next == ls.begin()) {
         wait = next->start - t;
@@ -1895,6 +2227,7 @@ const wchar_t* Model::DeskItemName(int k) {
     case kDLyrics: return L"Lyrics";
     case kDRecord: return L"Recording";
     case kDBtBattery: return L"Bluetooth battery";
+    case kDNext: return L"Next up";
     default: return L"";
     }
 }
@@ -1971,11 +2304,16 @@ std::wstring Model::DeskItemText(int k, int& icon) const {
     }
     case kDRecord: { // the game's recorder, only while a game is played with clips on
         constexpr ULONGLONG kSavedShowMs = 4000;
-        if (!games.Playing() || !clipOn) return L"";
+        if (!games.Playing() || !GamesOn()) return L"";
         icon = glyph::Pad; // drawn as a dot by the pill
-        if (!clip) return clipWhy.empty() ? L"" : L"Can't record this game";
+        const ClipKeeper::Mood mood = clip.Now();
+        if (mood == ClipKeeper::kIdle) return L"";
+        if (clipsSaving > 0) return L"Saving the clip";
         if (clipSavedAt && GetTickCount64() - clipSavedAt < kSavedShowMs) return L"Clip saved";
-        if (clip->Paused()) return L"Paused";
+        if (mood == ClipKeeper::kSoon) return L"Waiting for the game";
+        if (mood == ClipKeeper::kRetrying) return L"Starting again";
+        if (mood == ClipKeeper::kTrouble) return L"Can't record this game";
+        if (mood == ClipKeeper::kPaused) return L"Paused";
         return L"Recording · last " + ClipSpan(clipSecs);
     }
     case kDBtBattery: { // the lowest first, and a second if there is one
@@ -1985,6 +2323,16 @@ std::wstring Model::DeskItemText(int k, int& icon) const {
         std::wstring s;
         for (size_t i = 0; i < btCharges.size() && i < 2; ++i) s += (i ? L"  \u00B7  " : L"") + btCharges[i].name + L" " + std::to_wstring(btCharges[i].pct) + L"%";
         return s;
+    }
+    case kDNext: { // how soon first: a title that has to trim never takes the time with it
+        int64_t now = std::time(nullptr);
+        sys::cal::Next n = cals.NextUp(now);
+        if (!n.any || n.ev.start - now > kNextLeadSec) return L"";
+        icon = n.CanJoin() ? glyph::Meeting : glyph::Calendar; // the camera: a click joins
+        std::wstring when = sys::cal::Countdown(n, now);
+        if (deskNextHide || n.ev.title.empty()) return when;
+        const std::wstring& title = n.ev.title;
+        return when + L"  \u00B7  " + (title.size() > kDeskSongMax ? title.substr(0, kDeskSongMax - 1) + L"\u2026" : title);
     }
     case kDTimer:
         if (Activity() == kActNone) return L"";

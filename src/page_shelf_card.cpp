@@ -1,6 +1,7 @@
 // The shelf's cards: their faces per kind, the previews and text layouts they draw from, made once and let go when unused.
 #include <cmath>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "shelf_ui.h"
 #include "chrome.h"
@@ -18,9 +19,11 @@ constexpr size_t kCardText = 420; // a card shows the start of a text, never lay
 constexpr size_t kScanMax = 64 * 1024; // search reads this much of a text
 constexpr float kFootH = 14;
 constexpr size_t kSigChars = 32; // a text's first and last this many characters go into its signature
+constexpr float kGoneVeil = 0.6f; // how far the picture of a file that isn't there sinks into its card
 const Color kWhite{1, 1, 1, 1};
 
 std::unordered_map<uint64_t, Art> arts; // previews on the current device, by thumb key
+std::unordered_set<uint64_t> lost; // keys whose file wasn't there when last drawn: tried again once it's back
 ID2D1RenderTarget* artTarget = nullptr;
 bool forgot = false;
 uint32_t frame = 0;
@@ -111,6 +114,7 @@ uint64_t Sig(const sys::ShelfItem& it) { // everything those facts come from, ch
     mix((uint64_t)it.kind);
     mix(it.rgb);
     mix(it.text.size());
+    mix(it.textBytes);
     mix((uint64_t)(uintptr_t)it.text.data()); // moved or replaced: a new buffer
     for (size_t i = 0; i < it.text.size() && i < kSigChars; ++i) mix(it.text[i]);
     for (size_t i = it.text.size() > kSigChars ? it.text.size() - kSigChars : it.text.size(); i < it.text.size(); ++i) mix(it.text[i]);
@@ -155,24 +159,26 @@ void Badges(Canvas& c, const Theme& t, const D2D1_RECT_F& r, const sys::ShelfIte
     }
 }
 
-}
-
-View& V() {
-    static View v;
-    return v;
-}
-
-const Art* Thumb(Canvas& c, Model& m, uint64_t id, size_t slot, bool big) {
+const Art* ThumbOf(Canvas& c, Model& m, const sys::ShelfItem& it, size_t slot, bool big) {
     if (c.Target() != artTarget) Forget(), artTarget = c.Target(); // another device: nothing made for the old one is any use
     if (forgot) {
         forgot = false;
         m.shelf.ForgetThumbs(); // asked again, for this device
     }
-    uint64_t key = sys::Shelf::ThumbKey(id, slot, big);
-    auto it = arts.find(key);
-    if (it != arts.end()) {
-        it->second.used = frame;
-        return it->second.bmp ? &it->second : nullptr;
+    if (slot >= it.files.size()) return nullptr;
+    if (sys::Shelf::Stale(it.files[slot])) m.shelf.Look(it.id, slot); // in view: is it still there
+    uint64_t key = sys::Shelf::ThumbKey(it.id, slot, big);
+    auto at = arts.find(key);
+    if (it.files[slot].Gone()) {
+        lost.insert(key);
+        if (at == arts.end()) return nullptr;
+    } else if (lost.erase(key) && (at == arts.end() || !at->second.bmp)) { // back: the try that failed doesn't count
+        m.shelf.ForgetThumb(key);
+        if (at != arts.end()) arts.erase(at), at = arts.end();
+    }
+    if (at != arts.end()) {
+        at->second.used = frame;
+        return at->second.bmp ? &at->second : nullptr;
     }
     sys::Shelf::Pixels px;
     if (!m.shelf.TakeThumb(key, px)) {
@@ -205,6 +211,32 @@ const Art* Thumb(Canvas& c, Model& m, uint64_t id, size_t slot, bool big) {
     return a.brush ? &a : nullptr;
 }
 
+const wchar_t* Missing(Model& m, const sys::ShelfItem& it) { // what to say when nothing of a card is where it was; null: something is, or nobody knows yet
+    bool away = false;
+    for (size_t i = 0; i < it.files.size(); ++i) {
+        if (it.files[i].Gone()) {
+            away = away || it.files[i].where == sys::ShelfFile::kAway;
+            continue;
+        }
+        for (size_t k = i; i > 0 && k < it.files.size() && it.files.size() <= sys::Shelf::kLooksMax; ++k) // the ones shown are gone: are the others of the stack
+            if (it.files[k].where == sys::ShelfFile::kUnsure && sys::Shelf::Stale(it.files[k])) m.shelf.Look(it.id, k);
+        return nullptr;
+    }
+    return it.files.empty() ? nullptr : away ? L"Drive not connected" : L"Moved or deleted";
+}
+
+}
+
+View& V() {
+    static View v;
+    return v;
+}
+
+const Art* Thumb(Canvas& c, Model& m, uint64_t id, size_t slot, bool big) {
+    const sys::ShelfItem* it = m.shelf.Find(id);
+    return it ? ThumbOf(c, m, *it, slot, big) : nullptr;
+}
+
 void Cover(Canvas& c, ID2D1Bitmap* bmp, ID2D1BitmapBrush* b, const D2D1_RECT_F& r, float radius, float opacity, bool contain) {
     if (!bmp || !b || opacity <= 0 || Width(r) <= 0 || Height(r) <= 0) return;
     D2D1_SIZE_F s = bmp->GetSize();
@@ -219,6 +251,7 @@ void Cover(Canvas& c, ID2D1Bitmap* bmp, ID2D1BitmapBrush* b, const D2D1_RECT_F& 
 
 void Forget() {
     arts.clear();
+    lost.clear();
     lays.clear(); // code layouts hold this device's brushes
     ink.Reset();
     for (auto& r : roles) r.Reset();
@@ -314,10 +347,12 @@ static std::wstring Scan(const sys::ShelfItem& it) { // Detail's own work, done 
     if (it.HasFiles()) {
         const sys::ShelfFile& f = it.files[0];
         if (f.owned) return L"Image, kept by the shelf";
+        if (sys::Shelf::Own(f.path)) return L"Kept by the shelf"; // came as data only: its folder's name says nothing
         return (f.dir ? L"Folder in " : L"in ") + Folder(f.path);
     }
     if (it.kind == K::Link) return sys::shelfkind::ReadLink(it.text).type;
     if (it.kind == K::Color) return sys::shelfkind::ColorText(it.rgb, 1);
+    if (it.Long()) return std::to_wstring(it.textBytes / sizeof(wchar_t)) + L" characters"; // only its start is here to count
     size_t lines = 1, words = 0;
     bool inWord = false;
     for (size_t i = 0; i < it.text.size() && i < kScanMax; ++i) {
@@ -355,8 +390,9 @@ void Card(PageCtx& p, const D2D1_RECT_F& r, const sys::ShelfItem& it, float hove
     c.Fill(r, kRadius, t.cardHi.Mix(t.track, 0.5f * hover));
     D2D1_RECT_F in = Inset(r, 10, 9);
     uint64_t key = it.id << 4;
-    const Art* art = it.HasFiles() && !it.Stack() ? Thumb(c, m, it.id, 0, false) : nullptr;
-    bool bleed = it.kind == K::Image && art && !art->icon; // a picture fills its card
+    const Art* art = it.HasFiles() && !it.Stack() ? ThumbOf(c, m, it, 0, false) : nullptr;
+    const wchar_t* gone = Missing(m, it);
+    bool bleed = it.kind == K::Image && art && !art->icon && !gone; // a picture fills its card; one that isn't there is shown as the file it was
     Color dim = t.textDim;
     if (bleed) {
         D2D1_RECT_F pic = Inset(r, 1, 1);
@@ -369,30 +405,33 @@ void Card(PageCtx& p, const D2D1_RECT_F& r, const sys::ShelfItem& it, float hove
         float cw = (Width(g) - 4) / 2, ch = (Height(g) - 4) / 2;
         for (size_t i = 0; i < 4; ++i) {
             D2D1_RECT_F cell = Rect(g.left + (i % 2) * (cw + 4), g.top + (i / 2) * (ch + 4), cw, ch);
-            const Art* a = i < it.files.size() ? Thumb(c, m, it.id, i, false) : nullptr;
+            const Art* a = i < it.files.size() ? ThumbOf(c, m, it, i, false) : nullptr;
             if (a && !a->icon) Cover(c, a->bmp.Get(), a->brush.Get(), cell, i == 0 ? 11.0f : 7.0f, 1);
             else c.Fill(cell, 7, t.track.Alpha(i < it.files.size() ? 1.0f : 0.4f));
+            if (i < it.files.size() && it.files[i].Gone()) c.Fill(cell, i == 0 ? 11.0f : 7.0f, t.card.Alpha(kGoneVeil));
         }
-        Foot(c, in, glyph::Image, nullptr, Detail(it), dim);
+        Foot(c, in, glyph::Image, nullptr, gone ? std::wstring(gone) : Detail(it), dim);
     } else if (it.HasFiles() && it.Stack()) { // a file stack as a short list
         float y = in.top + 1;
         size_t shown = (std::min)(it.files.size(), (size_t)3);
         for (size_t i = 0; i < shown; ++i, y += 22) {
-            const Art* a = Thumb(c, m, it.id, i, false);
+            const Art* a = ThumbOf(c, m, it, i, false);
+            bool off = it.files[i].Gone();
             D2D1_RECT_F ic = Rect(in.left, y, 18, 18);
-            if (a) Cover(c, a->bmp.Get(), a->brush.Get(), ic, 3, 1, true);
-            else c.Icon(it.files[i].dir ? glyph::Folder : glyph::File, {ic.left + 9, ic.top + 9}, 15, t.accentHi);
-            c.Text(it.files[i].name, Rect(in.left + 24, y, Width(in) - 24, 18), Weight::Regular, 11.5f, t.text);
+            if (a) Cover(c, a->bmp.Get(), a->brush.Get(), ic, 3, off ? 1 - kGoneVeil : 1, true);
+            else c.Icon(it.files[i].dir ? glyph::Folder : glyph::File, {ic.left + 9, ic.top + 9}, 15, off ? t.textLow : t.accentHi);
+            c.Text(it.files[i].name, Rect(in.left + 24, y, Width(in) - 24, 18), Weight::Regular, 11.5f, off ? t.textLow : t.text);
         }
-        std::wstring more = it.files.size() > shown ? L"+" + std::to_wstring(it.files.size() - shown) + L" more, " + Detail(it) : Detail(it);
+        std::wstring more = gone ? std::wstring(gone) : it.files.size() > shown ? L"+" + std::to_wstring(it.files.size() - shown) + L" more, " + Detail(it) : Detail(it);
         Foot(c, in, glyph::File, nullptr, more, dim);
     } else if (it.HasFiles()) { // one file: its icon on frosted glass
         constexpr float kTile = 52;
         float cx = (r.left + r.right) / 2;
         D2D1_RECT_F tile = Rect(cx - kTile / 2, in.top + 2, kTile, kTile);
         Frosted(c, tile, 13, art, KindGlyph(it), t);
-        c.Text(it.Name(), Rect(in.left, tile.bottom + 8, Width(in), 17), Weight::Medium, 12, t.text, Align::Center);
-        c.Text(Detail(it), Rect(in.left, tile.bottom + 25, Width(in), 14), Weight::Light, 10.5f, dim, Align::Center);
+        if (gone) c.Fill(tile, 13, t.card.Alpha(kGoneVeil));
+        c.Text(it.Name(), Rect(in.left, tile.bottom + 8, Width(in), 17), Weight::Medium, 12, gone ? t.textDim : t.text, Align::Center);
+        c.Text(gone ? std::wstring(gone) : Detail(it), Rect(in.left, tile.bottom + 25, Width(in), 14), Weight::Light, 10.5f, dim, Align::Center);
     } else if (it.kind == K::Color) {
         D2D1_RECT_F sw = {in.left, in.top, in.right, in.bottom - kFootH - 20};
         c.Fill(sw, 11, Color::Rgb(it.rgb));
