@@ -23,6 +23,7 @@
 
 class Board;
 class DeskPill;
+class LyricFloat;
 
 class Drawer {
 public:
@@ -73,6 +74,10 @@ public:
     void StudioFrame();
     HANDLE DeskWait() const;
     void DeskFrame();
+    bool FloatNeeds() const; // floating lyrics have a frame to draw
+    HANDLE FloatWait() const;
+    void FloatFrame();
+    void SyncFloat(); // shown or not: music plays, and nothing has the screen
     static bool DeskFront(HWND w);
     bool CapNeeds() const; // the capture overlay or the screenshot editor has a frame to draw
     HANDLE CapWait() const;
@@ -101,6 +106,7 @@ private:
     void RecStop();
     void RecTick(); // once a second while recording: the chip's time, and a stop if the disk gave up
     std::unique_ptr<DeskPill> desk; // the long pill: its own window, on its own edge
+    std::unique_ptr<LyricFloat> lyrFloat; // floating lyrics: its own window, in a corner, on the long pill's device
     ClipMark saveMark; // a clip's news while a game has this screen: the panel and its device stay away
     int markSecs = 0; // recording for this long with the game in front
     void MarkTick(); // once a second: its pictures drawn ahead, a moment after recording began

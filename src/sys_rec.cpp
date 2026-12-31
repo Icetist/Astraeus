@@ -619,7 +619,7 @@ private:
             while (ok && !stop) {
                 WaitForSingleObject(ready, kAudioPollMs); // one app's sound wakes it; a device's is read on the beat
                 UINT32 frames = 0;
-                HRESULT hr;
+                HRESULT hr = S_OK; // stopped before the first look: nothing failed
                 while (!stop && SUCCEEDED(hr = capture->GetNextPacketSize(&frames)) && frames) {
                     BYTE* data = nullptr;
                     DWORD flags = 0;

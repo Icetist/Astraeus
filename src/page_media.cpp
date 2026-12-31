@@ -442,6 +442,18 @@ void DrawMedia(PageCtx& p) {
     bool menu = menuOpen;
     if (menu) ui.Block(true); // while it's up the page under it takes no clicks
     DrawMediaBody(p);
+    if (p.m.hasTrack && p.m.track.music) { // the words popped out to a corner of the screen, over everything: a bare mark, barely there until it's wanted
+        constexpr float kPopIcon = 15, kPopHit = 28, kPopInset = 20, kPopRest = 0.28f, kPopHover = 0.75f;
+        bool on = p.m.lyricFloat != 0;
+        D2D1_POINT_2F at = {p.area.right - kPopInset, p.area.top + kPopInset};
+        Ui::Hit h = ui.Button(Ui::Id("md.float"), Rect(at.x - kPopHit / 2, at.y - kPopHit / 2, kPopHit, kPopHit));
+        ui.Name(on ? L"Close floating lyrics" : L"Pop the lyrics out");
+        float hv = ui.Smooth(Ui::Id("md.float.h"), h.hover ? 1.0f : 0.0f, 16);
+        const Theme& t = p.media;
+        Color ink = on ? t.accentHi.Alpha(0.55f + 0.35f * hv) : t.text.Alpha(kPopRest + (kPopHover - kPopRest) * hv);
+        ui.C().Icon(glyph::OpenNew, at, kPopIcon, ink);
+        if (h.clicked) p.m.SetPref(p.m.lyricFloat, L"LyricFloat", on ? 0 : 1), p.wantFloat = true;
+    }
     if (menu) {
         ui.Block(false);
         SourceMenu(p);

@@ -17,6 +17,7 @@ public:
     bool Has() const { return !rows.empty(); }
     bool Busy() const { return moving; } // lines still gliding: keep frames at full rate
     bool Singing(double t) const; // a word is part way through lighting at song time t: the sweep shows every dropped frame
+    double NextStart(double t) const; // song time the next word or line starts lighting after t; -1 none: a still view sleeps until then
     // Draws into r at song time t (seconds); returns the time of a line that was clicked, or -1.
     double Draw(ID2D1DeviceContext* ctx, Canvas& c, Ui& ui, const D2D1_RECT_F& r, double t, float alpha, const Theme& look, bool playing);
     void Waiting(Canvas& c, const D2D1_RECT_F& r, float alpha, const Theme& look, double now); // the next song's lyrics are on their way

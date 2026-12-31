@@ -32,6 +32,7 @@ struct PageCtx {
     LyricView* lyrics = nullptr; // the media page's lyrics, laid out by the drawer before the frame
     bool lyricsWaiting = false; // a new song's lines are on their way
     double lyricsShift = 0; // seconds: the song's own timing nudge
+    bool wantFloat = false; // floating lyrics switched: shown or taken away now, not at the next second
     D2D1_RECT_F lyricsAt{}; // where the page means them to go, for the next frame's layout; empty: nowhere
 };
 

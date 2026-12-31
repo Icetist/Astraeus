@@ -1,5 +1,6 @@
 #include "drawer.h"
 #include "deskpill.h"
+#include "lyricfloat.h"
 #include "board.h"
 #include "cues.h"
 #include "entry.h"
@@ -169,6 +170,27 @@ bool Drawer::Create(HINSTANCE instance) {
         };
     } else {
         desk.reset();
+    }
+    lyrFloat = std::make_unique<LyricFloat>(model);
+    if (lyrFloat->Create()) {
+        if (desk) lyrFloat->SetShared(desk->Shared()); // one device for both: a second would cost its own memory
+        lyrFloat->onOpen = [this] { // the cover clicked: the panel, on the player
+            if (page != Model::kPgMedia) prevPage = page, page = Model::kPgMedia, pageT = 1;
+            pageSet = true;
+            Open();
+        };
+        lyrFloat->onFull = [this] { // fullscreen from the card: leaving it comes back to the card, not the panel
+            if (stage || hidden || !model.hasTrack) return;
+            stageAway = true;
+            OpenStage();
+            SyncDesk(); // the card steps aside at once
+        };
+        lyrFloat->onTidy = [this] {
+            trimOwed = true; // it has gone, its buffers too
+            TidyDesk();
+        };
+    } else {
+        lyrFloat.reset();
     }
     Log(L"started");
     return true;
@@ -2147,6 +2169,7 @@ void Drawer::Frame() {
     if (themes) {
         if (desk) desk->Refresh();
         for (auto& d : extraDesks) if (d) d->Refresh();
+        if (lyrFloat) lyrFloat->Refresh();
     }
     SyncCover();
 

@@ -88,6 +88,8 @@ constexpr int kVeilTaps = 8; // copies round a ring: a soft smear, with no blur 
 constexpr float kVeilSpread = 3.2f, kVeilInk = 0.17f; // its radius in dips, and each copy's share of the ink
 constexpr double kVeilForget = 1.0; // the page out of sight this long: the addresses cover up again
 constexpr float kVeilRate = 14;
+constexpr float kRatesInRow = 620; // a throughput card this wide holds up, down and latency side by side; narrower (the side edge), down goes under up
+constexpr float kRateLineH = 34, kRateDownX = 250, kGraphTop = 92; // a second rate's line; down's place beside up; where the graph starts below the figures
 bool ipShown[2] = {}; // the local and public address, uncovered by a click; never saved
 double ipSeen = -10;
 
@@ -224,8 +226,10 @@ void DrawNet(PageCtx& p) {
     c.TextSp(L"THROUGHPUT", Rect(graph.left + 20, graph.top + 18, 200, 14), Weight::Medium, 10, t.textLow, 1.4f);
     c.Icon(glyph::Up, {graph.left + 30, graph.top + 56}, 20, t.accentHi);
     c.Text(fmt::Rate(n.upBps), Rect(graph.left + 46, graph.top + 42, 170, 30), Weight::Light, 22, t.text);
-    c.Icon(glyph::Down, {graph.left + 250, graph.top + 56}, 20, t.accent);
-    c.Text(fmt::Rate(n.downBps), Rect(graph.left + 266, graph.top + 42, 170, 30), Weight::Light, 22, t.text);
+    const bool stacked = Width(graph) < kRatesInRow; // side by side, down would run into the latency on the right
+    const float downX = stacked ? 10 : kRateDownX, downY = stacked ? kRateLineH : 0;
+    c.Icon(glyph::Down, {graph.left + downX + 20, graph.top + 56 + downY}, 20, t.accent);
+    c.Text(fmt::Rate(n.downBps), Rect(graph.left + downX + 36, graph.top + 42 + downY, 170, 30), Weight::Light, 22, t.text);
     float pm = p.m.pingMs; // latency to the internet, measured only while this page shows
     D2D1_RECT_F lat = Rect(graph.right - 170, graph.top + 16, 150, 70);
     c.TextSp(L"LATENCY", Rect(lat.left, lat.top + 2, Width(lat), 14), Weight::Medium, 10, t.textLow, 1.4f, Align::Right);
@@ -233,7 +237,7 @@ void DrawNet(PageCtx& p) {
     c.Text(ms, Rect(lat.left, lat.top + 26, Width(lat), 30), Weight::Light, 22, pm >= 0 ? t.text : t.textDim, Align::Right);
     if (pm >= 0) c.Text(L"\u00B1 " + std::to_wstring((int)std::lround(p.m.jitterMs)) + L" ms jitter", Rect(lat.left, lat.top + 54, Width(lat), 16), Weight::Light, 11, t.textDim, Align::Right);
 
-    float top = graph.top + 92, bottom = graph.bottom - 16, mid = (top + bottom) / 2; // graph split: up on top, down mirrored below
+    float top = graph.top + kGraphTop + downY, bottom = graph.bottom - 16, mid = (top + bottom) / 2; // graph split: up on top, down mirrored below
     float peak = (std::max)((std::max)(p.m.upHist.Max(), p.m.downHist.Max()), 64.0f * 1024); // shared scale, 64 KB/s floor
     D2D1_RECT_F upR = {graph.left + 1, top, graph.right - 1, mid - 1};
     D2D1_RECT_F downR = {graph.left + 1, mid + 1, graph.right - 1, bottom};

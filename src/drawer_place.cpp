@@ -1,5 +1,7 @@
 // Where the drawer lives: its screen and edge, the hover strips on the other screens, and stepping aside for fullscreen apps.
 #include "drawer.h"
+
+#include "lyricfloat.h"
 #include "board.h"
 #include "deskpill.h"
 
@@ -284,6 +286,7 @@ void Drawer::Wake() {
     ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); // back over whatever topmost came up after us
     for (HWND s : strips) SetWindowPos(s, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    if (lyrFloat) lyrFloat->Under(hwnd); // floating lyrics stay just under it
     SyncHide(); // a real game in front still hides it
     Log(L"woken by a second launch");
 }
@@ -413,6 +416,7 @@ void Drawer::StayOnTop() { // at sign-in the shell starts after us and its windo
         if (!GetWindowRect(w, &r) || !IntersectRect(&both, &r, &me) || Passing(w)) continue;
         SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         for (HWND s : strips) SetWindowPos(s, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        if (lyrFloat) lyrFloat->Under(hwnd);
         wchar_t cls[48] = {};
         GetClassNameW(w, cls, 48);
         if (coverCls != cls) coverCls = cls, Log((L"back over " + coverCls).c_str());

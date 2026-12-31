@@ -102,6 +102,7 @@ void LyricView::Sync(ID2D1DeviceContext* ctx, const std::shared_ptr<const sys::L
     size = sz;
     pad = size * kHazeSigma * 3.2f; // room for the blur to spread
     rows.clear();
+    moving = false; // nothing left to glide
     seenLo = 0; // they counted the old lines
     seenHi = -1;
     if (!same) {
@@ -261,6 +262,16 @@ bool LyricView::Singing(double t) const {
     if (t < l.words[0].at) return false;
     size_t k = SungWord(l.words, t);
     return t - l.words[k].at < WordSpan(l, k) || Swell(row, t) > 0; // or a held word's bloom is still settling
+}
+
+double LyricView::NextStart(double t) const {
+    for (const Row& row : rows) { // in order: the first line or word that starts after t
+        const sys::LyricLine& l = *row.src;
+        if (l.start > t) return l.start;
+        for (const sys::Word& w : l.words)
+            if (w.at > t) return w.at;
+    }
+    return -1;
 }
 
 void LyricView::Haze(ID2D1DeviceContext* ctx, const Row& row, D2D1_POINT_2F at, float scale, Color col) { // the baked blur, tinted

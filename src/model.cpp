@@ -224,6 +224,12 @@ Model::Model(const Config& c) : cfg(c), portable(sys::IsPortable()), look(sys::R
     quiet = sys::ReadNum(kQuietVal, 0) ? 1 : 0; // missing means off
     fullLyrics = (std::clamp)(sys::ReadNum(L"FullLyrics", 1), 0, 1);
     mediaLyrics = (std::clamp)(sys::ReadNum(L"MediaLyrics", 0), 0, 1);
+    lyricFloat = (std::clamp)(sys::ReadNum(L"LyricFloat", 0), 0, 1);
+    lyricFloatMin = (std::clamp)(sys::ReadNum(L"LyricFloatMin", 0), 0, 1);
+    lyricFloatLock = (std::clamp)(sys::ReadNum(L"LyricFloatLock", 0), 0, 1);
+    lyricFloatCorner = (std::clamp)(sys::ReadNum(L"LyricFloatCorner", 3), 0, 3);
+    lyricFloatX = sys::ReadNum(L"LyricFloatX", -1), lyricFloatY = sys::ReadNum(L"LyricFloatY", -1); // any screen position: a screen to the left or above is negative
+    lyricFloatW = (std::clamp)(sys::ReadNum(L"LyricFloatW", 360), 280, 720), lyricFloatH = (std::clamp)(sys::ReadNum(L"LyricFloatH", 164), 120, 480); // as LyricFloat clamps them
     fahr = (std::clamp)(sys::ReadNum(L"Fahrenheit", cfg.fahr ? 1 : 0), 0, 1);
     BOOL anim = TRUE;
     SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &anim, 0); // windows' own "animation effects": off means start calm
@@ -641,7 +647,7 @@ void Model::Tick() {
     if (quietByGame && !games.Playing()) SetQuiet(false), quietByGame = false; // however the session ended, even one too short to keep
     ClipSync();
     PhraseSync();
-    if ((fullLyrics || mediaLyrics || PillLyrics()) && hasTrack && track.music && track.duration > 0) // the song's lyrics, fetched while it plays: ready long before fullscreen opens; a cache check once known
+    if ((fullLyrics || mediaLyrics || lyricFloat || PillLyrics()) && hasTrack && track.music && track.duration > 0) // the song's lyrics, fetched while it plays: ready long before fullscreen opens; a cache check once known
         lyrics.Want(track.title, track.artist, track.album, track.duration / 1e7);
     if (focusOn && !focusPaused && GetTickCount64() >= focusEnd) { // a block ends: focus hands over to a break, a break to the next round
         focusEvent = focusBreak ? 2 : 1;
@@ -709,7 +715,7 @@ void Model::ReadAudio() {
 void Model::OnMedia() {
     hasTrack = media.Snapshot(track);
     media.Sources(mediaSources, mediaPin);
-    if ((fullLyrics || mediaLyrics || PillLyrics()) && hasTrack && track.music && track.duration > 0) lyrics.Want(track.title, track.artist, track.album, track.duration / 1e7); // ready before fullscreen opens; no-op once known
+    if ((fullLyrics || mediaLyrics || lyricFloat || PillLyrics()) && hasTrack && track.music && track.duration > 0) lyrics.Want(track.title, track.artist, track.album, track.duration / 1e7); // ready before fullscreen opens; no-op once known
 }
 
 void Model::OnBright(WPARAM value) {

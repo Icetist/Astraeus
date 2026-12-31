@@ -5,6 +5,7 @@
 
 #include "board.h"
 #include "deskpill.h"
+#include "lyricfloat.h"
 #include "glyphs.h"
 
 #include <algorithm>
@@ -325,6 +326,10 @@ void Drawer::SyncDeskPills() {
 
 void Drawer::RestDeskGpu() {
     if (!desk) return;
+    if (lyrFloat && (lyrFloat->Up() || lyrFloat->Holds())) { // floating lyrics draw on it too
+        deskGpuAt = 0;
+        return;
+    }
     auto idle = [](const std::unique_ptr<DeskPill>& p) { return !p || (!p->Up() && !p->Holds()); };
     if (!idle(desk) || !std::all_of(extraDesks.begin(), extraDesks.end(), idle)) {
         deskGpuAt = 0;
@@ -356,7 +361,34 @@ void Drawer::TidyDesk() {
     gfx::GiveBack();
 }
 
+void Drawer::SyncFloat() {
+    if (!lyrFloat) return;
+    const sys::Track& tr = model.track;
+    HMONITOR on = lyrFloat->Screen() ? lyrFloat->Screen() : MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY);
+    bool taken = stage || studio || shotPick || shotEdit || (desk && desk->Editing()) || BoardOn(on); // the fullscreen player shows the words itself; the capture tools, the editors and a dashboard have the screen
+    lyrFloat->Want(model.lyricFloat && model.hasTrack && tr.music && !taken && !Unseen() && !FullOn(on)); // never over a game or a video filling its screen
+    lyrFloat->Second();
+    lyrFloat->Under(hwnd);
+}
+
+bool Drawer::FloatNeeds() const { return lyrFloat && lyrFloat->Needs() && (!Unseen() || !lyrFloat->Up()); } // locked: it still fades away, and lets the device go
+
+HANDLE Drawer::FloatWait() const { return lyrFloat && lyrFloat->Needs() ? lyrFloat->Wait() : nullptr; }
+
+void Drawer::FloatFrame() {
+    if (!lyrFloat || !lyrFloat->Needs()) return;
+    bool fading = shellT < 1 || mediaT < 1;
+    if (fading && !MainShown() && !DeskNeeds()) { // neither the panel nor the long pill carries the crossfade: this does
+        ULONGLONG at = GetTickCount64();
+        StepTheme((std::min)((at - deskFadeAt) / 1000.0f, 0.05f));
+        deskFadeAt = at;
+    }
+    lyrFloat->Frame(BoardMedia()); // the song's colours; glass has nothing of its own to blur behind a corner card: its dark twin
+    if (fading) lyrFloat->Refresh();
+}
+
 void Drawer::SyncDesk() {
+    SyncFloat(); // the same moments decide both: a game, the fullscreen player, a capture
     if (!desk || desk->Editing()) return;
     if (opened) longHeld = false; // the panel took over: a new call brings it back
     HMONITOR prim = MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY);

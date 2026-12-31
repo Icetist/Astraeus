@@ -625,10 +625,11 @@ void Run() {
     for (;;) {
         Drawer& d = *app->drawer;
         if (d.NeedsFrame() && !d.FrameWait()) d.Frame(); // no waitable yet, draw once to create it
-        HANDLE waits[6];
+        HANDLE waits[8];
         if (d.StudioNeeds() && !d.StudioWait()) d.StudioFrame();
         if (d.CapNeeds() && !d.CapWait()) d.CapFrame();
         if (d.DeskNeeds() && !d.DeskWait()) d.DeskFrame(); // no waitable yet, draw once to create it
+        if (d.FloatNeeds() && !d.FloatWait()) d.FloatFrame();
         DWORD n = 0;
         HANDLE frame = d.NeedsFrame() ? d.FrameWait() : nullptr; // only wait on vsync while animating
         if (frame) waits[n++] = frame;
@@ -636,13 +637,15 @@ void Run() {
         if (dash) waits[n++] = dash;
         HANDLE pill = d.DeskNeeds() ? d.DeskWait() : nullptr; // the desktop pill, only while it has something to draw
         if (pill) waits[n++] = pill;
+        HANDLE lyr = d.FloatNeeds() ? d.FloatWait() : nullptr; // floating lyrics, only while something on them moves
+        if (lyr) waits[n++] = lyr;
         HANDLE studio = d.StudioNeeds() ? d.StudioWait() : nullptr; // the clip studio, only while it has something to draw
         if (studio) waits[n++] = studio;
         HANDLE cap = d.CapNeeds() ? d.CapWait() : nullptr; // the capture overlay or the screenshot editor, while something moves
         if (cap) waits[n++] = cap;
         if (app->iniWatch != INVALID_HANDLE_VALUE) waits[n++] = app->iniWatch; // a write to astraeus.ini wakes us, nothing polls it
         constexpr DWORD kPillPatienceMs = 250; // the pill's editor covers the screen: a signal that never comes must not leave it frozen there
-        DWORD r = MsgWaitForMultipleObjectsEx(n, n ? waits : nullptr, pill ? kPillPatienceMs : INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE); // sleep until vsync or input, 0 cpu idle
+        DWORD r = MsgWaitForMultipleObjectsEx(n, n ? waits : nullptr, pill || lyr ? kPillPatienceMs : INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE); // sleep until vsync or input, 0 cpu idle
         if (r < WAIT_OBJECT_0 + n && waits[r - WAIT_OBJECT_0] == app->iniWatch) { // the folder changed: settle, then look at the ini
             FindNextChangeNotification(app->iniWatch);
             SetTimer(app->host, kIniTimer, kIniSettleMs, nullptr);
@@ -650,6 +653,7 @@ void Run() {
         if (frame && r == WAIT_OBJECT_0) d.Frame(); // then fall through: glass commits its blur outline from queued messages, it must not wait a frame
         if (dash && r < WAIT_OBJECT_0 + n && waits[r - WAIT_OBJECT_0] == dash) d.BoardFrame();
         if (pill && (r == WAIT_TIMEOUT || (r < WAIT_OBJECT_0 + n && waits[r - WAIT_OBJECT_0] == pill))) d.DeskFrame();
+        if (lyr && (r == WAIT_TIMEOUT || (r < WAIT_OBJECT_0 + n && waits[r - WAIT_OBJECT_0] == lyr))) d.FloatFrame();
         if (studio && r < WAIT_OBJECT_0 + n && waits[r - WAIT_OBJECT_0] == studio) d.StudioFrame();
         if (cap && r < WAIT_OBJECT_0 + n && waits[r - WAIT_OBJECT_0] == cap) d.CapFrame();
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) { // drain all queued input

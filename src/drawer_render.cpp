@@ -8,6 +8,7 @@
 #include "entry.h"
 #include "faces_state.h"
 #include "glyphs.h"
+#include "lyricfloat.h"
 #include "mem.h"
 #include "pages.h"
 #include "chrome.h"
@@ -535,8 +536,12 @@ void Drawer::SyncThemeNow() { // frames skip a closed panel: left to them, the t
     if (shellT >= 1 && mediaT >= 1) return;
     if (MainShown()) {
         Redraw(); // its frames carry the crossfade
+        if (lyrFloat) lyrFloat->Refresh();
     } else if (desk && desk->Up()) {
         desk->Refresh(); // the long pill's do
+        if (lyrFloat) lyrFloat->Refresh();
+    } else if (lyrFloat && lyrFloat->Up()) {
+        lyrFloat->Refresh(); // floating lyrics' frames carry it
     } else { // nobody to see it: there's nothing to fade
         shellNow = shellTo, mediaNow = mediaTo;
         shellT = mediaT = 1;
@@ -827,6 +832,7 @@ void Drawer::DrawBody(float h, float dt, float uiDt, double now) {
         Close(); // page asked to close, after drawing finishes
     }
     if (pc.wantStage) OpenStage();
+    if (pc.wantFloat) SyncFloat();
     if (!pc.wantClip.empty()) OpenStudio(pc.wantClip);
     if (pc.wantPage >= 0) SetPage(pc.wantPage);
 }
@@ -930,6 +936,7 @@ void Drawer::StageFrame() {
         twin.reset();
         stage.reset();
         trimOwed = true;
+        SyncDesk(); // the long pill and floating lyrics come back now, not on the next second
         stageBack = stageAway = stageHalo = false;
     }
 }

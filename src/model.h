@@ -390,6 +390,12 @@ public:
     bool haloKeeps = false; // halobar runs with its pills kept to itself: none drop here, ours included
     int fullLyrics = 1; // the fullscreen player shows synced lyrics beside the cover (on by default)
     int mediaLyrics = 0; // the media page shows them too, beside the song (off by default)
+    int lyricFloat = 0; // a small card of them in a corner, over every window but astraeus (off by default)
+    int lyricFloatMin = 0; // folded to a round cover
+    int lyricFloatLock = 0; // clicks go through it
+    int lyricFloatCorner = 3; // 0 top left, 1 top right, 2 bottom left, 3 bottom right
+    int lyricFloatX = -1, lyricFloatY = -1; // where it was last let go, screen pixels: which screen it's on. -1: the main one
+    int lyricFloatW = 360, lyricFloatH = 164; // the card's size, dips, as it was last stretched to
     int fahr = 0; // temperatures in fahrenheit; until it's set in settings, as the ini says
     bool settingsOpen = false;
     bool calOpen = false, calFresh = false; // fresh: just opened, start on this month
